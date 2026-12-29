@@ -243,29 +243,39 @@ class PresetActions final : public juce::Component {
         report.setReadOnly(true);
         report.setScrollbarsShown(true);
         addAndMakeVisible(report);
-        bind(save, "SavePreset", [this] { onSave(name.getText()); });
-        bind(import, "ImportPresets", [this] { onFile(false); });
-        bind(exportButton, "ExportPresets", [this] { onFile(true); });
-        bind(done, "ClosePresetActions", [this] { onClose(); });
+        bind(save, "SavePreset", [this] { disarmOverwrite(); onSave(name.getText()); });
+        bind(import, "ImportPresets", [this] { disarmOverwrite(); onFile(false); });
+        bind(exportButton, "ExportPresets", [this] {
+            if (pendingOverwrite != juce::File{}) {
+                auto target = std::exchange(pendingOverwrite, juce::File{});
+                disarmOverwrite();
+                if (onConfirmOverwrite) onConfirmOverwrite(target);
+                return;
+            }
+            onFile(true);
+        });
+        bind(done, "ClosePresetActions", [this] { disarmOverwrite(); onClose(); });
         mine.setComponentID("UserPresetList");
         mine.setTitle("Your presets");
         mine.setTextWhenNothingSelected("No saved presets");
         mine.setColour(juce::ComboBox::backgroundColourId, card);
         mine.setColour(juce::ComboBox::outlineColourId, surface);
         mine.setColour(juce::ComboBox::textColourId, foreground);
-        mine.onChange = [this] { disarm(); updateEditing(); };
+        mine.onChange = [this] { disarm(); disarmOverwrite(); updateEditing(); };
         addAndMakeVisible(mine);
         bind(rename, "RenamePreset", [this] {
             disarm();
+            disarmOverwrite();
             if (const auto* target = selected()) onRename(*target, name.getText());
         });
         bind(remove, "DeletePreset", [this] {
+            disarmOverwrite();
             const auto* target = selected();
             if (target == nullptr) return;
             if (!armed) {
                 armed = true;
                 remove.setButtonText("Confirm delete");
-                display("Delete \"" + label(*target) + "\"? Press Confirm delete again. This cannot be undone.");
+                display("Delete \"" + displayLabel(*target) + "\"? Press Confirm delete again. This cannot be undone.");
                 return;
             }
             disarm();
@@ -276,9 +286,21 @@ class PresetActions final : public juce::Component {
 
     std::function<void(juce::String)> onSave;
     std::function<void(bool)> onFile;
+    std::function<void(const juce::File&)> onConfirmOverwrite;
     std::function<void()> onClose;
     std::function<void(const PresetLibrary::Preset&, juce::String)> onRename;
     std::function<void(const PresetLibrary::Preset&)> onDelete;
+
+    void armOverwrite(const juce::File& target) {
+        pendingOverwrite = target;
+        exportButton.setButtonText("Confirm overwrite");
+        display("File \"" + target.getFileName() + "\" already exists. Press Confirm overwrite to replace it, or Done to cancel.");
+    }
+
+    void disarmOverwrite() {
+        pendingOverwrite = juce::File{};
+        exportButton.setButtonText(juce::String::fromUTF8("Export\xe2\x80\xa6"));
+    }
 
     // Only the user's own presets are listed; factory scales cannot be changed here.
     // `current` is the sounding interval pattern, preselected when it is one of them.
@@ -287,7 +309,7 @@ class PresetActions final : public juce::Component {
         list = presets;
         mine.clear(juce::dontSendNotification);
         int choose = 0;
-        for (size_t i = 0; i < list.size(); ++i) mine.addItem(label(list[i]), static_cast<int>(i) + 1);
+        for (size_t i = 0; i < list.size(); ++i) mine.addItem(displayLabel(list[i]), static_cast<int>(i) + 1);
         auto find = [&](auto&& same) {
             const auto it = std::find_if(list.begin(), list.end(), same);
             return it == list.end() ? 0 : static_cast<int>(it - list.begin()) + 1;
@@ -307,6 +329,7 @@ class PresetActions final : public juce::Component {
     void open() {
         name.clear();
         disarm();
+        disarmOverwrite();
         display("Save the current intervals or transfer your preset library. Import accepts JSON and legacy scales.txt.");
         setVisible(true);
         if (isShowing()) name.grabKeyboardFocus();
@@ -365,8 +388,26 @@ class PresetActions final : public juce::Component {
         const int id = mine.getSelectedId();
         return id >= 1 && static_cast<size_t>(id) <= list.size() ? &list[static_cast<size_t>(id) - 1] : nullptr;
     }
-    static juce::String label(const PresetLibrary::Preset& preset) {
+    static juce::String baseLabel(const PresetLibrary::Preset& preset) {
         return preset.name.isEmpty() ? juce::String("Untitled scale") : preset.name;
+    }
+    static juce::String intervalsText(const std::vector<int>& steps) {
+        juce::String out;
+        for (size_t i = 0; i < steps.size(); ++i) {
+            if (i > 0) out << " ";
+            out << steps[i];
+        }
+        return out;
+    }
+    // Appends intervals whenever a preset is unnamed or shares its displayed label with another entry
+    // (for example, an unnamed preset alongside one explicitly named "Untitled scale").
+    juce::String displayLabel(const PresetLibrary::Preset& preset) const {
+        const auto base = baseLabel(preset);
+        int matches = 0;
+        for (const auto& entry : list)
+            if (baseLabel(entry).equalsIgnoreCase(base)) ++matches;
+        if (preset.name.isEmpty() || matches > 1) return base + " (" + intervalsText(preset.intervals) + ")";
+        return base;
     }
     void disarm() {
         armed = false;
@@ -381,6 +422,7 @@ class PresetActions final : public juce::Component {
 
     PresetLibrary::Presets list;
     bool armed = false;
+    juce::File pendingOverwrite;
     juce::ComboBox mine;
     juce::TextEditor name, report;
     EditorButton rename{"Rename to field", EditorButton::disclosure}, remove{"Delete", EditorButton::disclosure};

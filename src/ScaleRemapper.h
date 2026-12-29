@@ -89,9 +89,9 @@ class MidiScaleRemapper : public AudioProcessor, private Timer, private AsyncUpd
     }
     ~MidiScaleRemapper() override {
         scaleSync.stopTimer();
-        lumi.reset();  // Last one out unloads the program from the device.
-        cancelPendingUpdate();
         stopTimer();
+        cancelPendingUpdate();
+        lumi.reset();  // Last one out unloads the program from the device.
     }
 
     // Message thread. Writes derived interval parameters and tells the host about them.
@@ -110,7 +110,10 @@ class MidiScaleRemapper : public AudioProcessor, private Timer, private AsyncUpd
     // Only the active instance (see DeviceHub) is heard or answered.
     void syncLumi() {
         auto &device = lumiMediator();
-        if (device.takeColourToggle()) viewState.toggleColours();
+        if (device.takeColourToggle()) {
+            viewState.toggleColours();
+            updateHostDisplay(ChangeDetails{}.withNonParameterStateChanged(true));
+        }
         const auto pattern = scale.effectiveSteps();
         lumiFeed.update(device, pattern.steps, pattern.count, rootNote.get(), transformEnabled.get(),
                         viewState.get().colours);
@@ -122,6 +125,7 @@ class MidiScaleRemapper : public AudioProcessor, private Timer, private AsyncUpd
     scale_remapper::PresetNavigation &presetNavigation() { return navigation; }
     // Message thread. Applies queued Previous / Next commands, also with no editor open.
     int applyNavigation() {
+        if (restoringState.load(std::memory_order_acquire)) return 0;
         const int taken = navigator.drain(navigation, filterState.get(), parameters, scale);
         scale.syncSteps();  // Outside any parameter callback: the host sees the new intervals.
         return taken;
@@ -194,10 +198,9 @@ class MidiScaleRemapper : public AudioProcessor, private Timer, private AsyncUpd
     double getTailLengthSeconds() const override { return 0; }
 
     void getStateInformation(MemoryBlock &destData) override {
-        auto state = parameters.copyState();
-        // A selection the host just made must be saved with its steps. The parameters stay untouched:
-        // the message thread writes them and tells the host, not a save that may run on any thread.
-        scale.applyPendingToSnapshot(state);
+        // Captures APVTS and pending derived steps together so a concurrent syncSteps()
+        // cannot clear pending between copyState() and the overlay.
+        auto state = scale.copyState();
         state.addChild(filterState.get().toState(), -1, nullptr);
         state.addChild(navigation.get().toState(), -1, nullptr);
         state.addChild(viewState.toState(), -1, nullptr);
@@ -209,20 +212,27 @@ class MidiScaleRemapper : public AudioProcessor, private Timer, private AsyncUpd
         std::unique_ptr<XmlElement> xmlState(getXmlFromBinary(data, sizeInBytes));
 
         if (xmlState == nullptr || !xmlState->hasTagName(parameters.state.getType())) return;
+        restoringState.store(true, std::memory_order_release);
+        const struct RestoreGuard {
+            std::atomic<bool> &flag;
+            ~RestoreGuard() { flag.store(false, std::memory_order_release); }
+        } restoreGuard{restoringState};
+
         auto snapshot = ValueTree::fromXml(*xmlState);
         const auto type = scale_remapper::PresetQuery::stateType();
         filterState.set(scale_remapper::PresetQuery::fromState(snapshot.getChildWithName(type)));
         // A missing, unknown or unusable node restores the default: navigation Off.
         const auto navigationType = scale_remapper::NavigationSettings::stateType();
-        navigation.set(scale_remapper::NavigationSettings::fromState(snapshot.getChildWithName(navigationType)));
+        navigation.restore(scale_remapper::NavigationSettings::fromState(snapshot.getChildWithName(navigationType)));
         // A missing or unusable node leaves the defaults (the size and modes older projects always had).
         const auto viewType = scale_remapper::EditorViewState::stateType();
-        viewState.set(scale_remapper::EditorViewState::fromState(snapshot.getChildWithName(viewType)));
+        viewState.restore(scale_remapper::EditorViewState::fromState(snapshot.getChildWithName(viewType)));
         // The optional UI state is not part of APVTS or scale restoration.
         for (const auto &optional : {type, navigationType, viewType})
             for (auto node = snapshot.getChildWithName(optional); node.isValid(); node = snapshot.getChildWithName(optional))
                 snapshot.removeChild(node, nullptr);
         scale.restore(snapshot);
+        navigation.invalidate();
     }
 
    private:
@@ -444,6 +454,7 @@ class MidiScaleRemapper : public AudioProcessor, private Timer, private AsyncUpd
     scale_remapper::ScaleState scale{parameters};
     ScaleSync scaleSync;
     std::atomic<bool> scaleSyncRequested{false};
+    std::atomic<bool> restoringState{false};
     std::unique_ptr<Mediator> lumi;
     scale_remapper::lumi::LumiFeed<Mediator> lumiFeed;
     const AudioParameterBool& transformEnabled = *static_cast<AudioParameterBool*>(parameters.getParameter("transformEnabled"));

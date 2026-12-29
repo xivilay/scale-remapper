@@ -131,7 +131,12 @@ class CategoryPicker final : public juce::Component {
             rail.removeFromTop(1);
             menu.setBounds(rail.reduced(5, 4));
             area.removeFromLeft(1);
-            if (hasHints) {
+            // Always reserve at least one full result row (46 px) plus bottom margin.
+            static constexpr int minResultsHeight = 50;
+            const int hintsSpace = area.getHeight() - stripeHeight - 2 - minResultsHeight;
+            const bool showHints = hasHints && hintsSpace >= 52;
+            matches.setVisible(showHints);
+            if (showHints) {
                 const int w = area.getWidth() - matches.getScrollBarThickness() - 8;
                 int y = 0;
                 for (auto* hint : hints) {
@@ -141,7 +146,7 @@ class CategoryPicker final : public juce::Component {
                     y += height;
                 }
                 suggestions.setSize(w, y);
-                const int listH = juce::jmin(y, 72, juce::jmax(28, area.getHeight() - stripeHeight - 104));
+                const int listH = juce::jmin(y, 72, juce::jmax(28, hintsSpace - 24));
                 suggestBox = area.removeFromTop(20 + listH + 4);
                 matches.setBounds(suggestBox.withTrimmedTop(20).withTrimmedBottom(4).reduced(4, 0));
                 area.removeFromTop(1);

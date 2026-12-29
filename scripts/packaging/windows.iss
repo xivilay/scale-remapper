@@ -10,6 +10,9 @@
 #ifndef OutputDir
   #define OutputDir "..\..\dist"
 #endif
+#ifndef NoticesFile
+  #define NoticesFile "..\..\docs\THIRD_PARTY_NOTICES.md"
+#endif
 
 [Setup]
 AppId={{8D7B1E3E-4D6A-4E6E-A3E4-6B5D9F8A1C2E}
@@ -43,7 +46,7 @@ Source: "{#ArtefactsDir}\Standalone\ScaleRemapper.exe"; DestDir: "{app}"; Compon
 Source: "{#ArtefactsDir}\VST3\ScaleRemapper.vst3\*"; DestDir: "{commoncf64}\VST3\ScaleRemapper.vst3"; Components: vst3; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#ArtefactsDir}\LV2\ScaleRemapper.lv2\*"; DestDir: "{commoncf64}\LV2\ScaleRemapper.lv2"; Components: lv2; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#SourceRoot}\LICENSE.md"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#SourceRoot}\docs\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#NoticesFile}"; DestDir: "{app}"; DestName: "THIRD_PARTY_NOTICES.txt"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\ScaleRemapper"; Filename: "{app}\ScaleRemapper.exe"; Components: standalone

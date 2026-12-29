@@ -139,6 +139,13 @@ class PresetLibrary {
         return merge(std::move(incoming), report);
     }
 
+    juce::Result importFromJson(const juce::String& doc, MergeReport& report) const {
+        report = {};
+        Presets incoming;
+        if (auto result = parseJson(doc, incoming, false); result.failed()) return result;
+        return merge(std::move(incoming), report);
+    }
+
     juce::Result importPresets(Presets incoming, MergeReport& report) const {
         return merge(std::move(incoming), report);
     }
@@ -227,6 +234,12 @@ class PresetLibrary {
             !juce::CharPointer_UTF8::isValidString(bytes.get(), static_cast<int>(length)))
             return juce::Result::fail("Incomplete or invalid UTF-8 preset file");
         const auto doc = juce::String::fromUTF8(bytes.get(), static_cast<int>(length));
+        return parseJson(doc, output, allowMissing);
+    }
+
+    static juce::Result parseJson(const juce::String& doc, Presets& output, bool rejectDuplicates) {
+        if (doc.isEmpty() || doc.getNumBytesAsUTF8() > maxBytes)
+            return juce::Result::fail("Cannot read preset file or invalid file size");
         juce::var parsed;
         // JUCE's parser reads just the first value. Wrap it to check for extra content.
         if (juce::JSON::parse("[" + doc + "]", parsed).failed() || !parsed.isArray() || parsed.size() != 1)
@@ -248,7 +261,7 @@ class PresetLibrary {
                 entry.intervals.push_back(static_cast<int>(step));
             }
             if (!valid(entry)) return juce::Result::fail("Invalid name or octave intervals");
-            if (allowMissing && find(entries, entry) != entries.end()) return juce::Result::fail("Conflicting entries in preset library");
+            if (rejectDuplicates && find(entries, entry) != entries.end()) return juce::Result::fail("Conflicting entries in preset library");
             entries.push_back(std::move(entry));
         }
         output = std::move(entries);

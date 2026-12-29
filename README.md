@@ -60,7 +60,7 @@ cmake --build build --config Release
 ctest --test-dir build -C Release --output-on-failure
 ```
 
-`GoldenMidi` verifies MIDI remapping and state persistence against a recorded reference. `EditorMidi` drives the UI components and requires a display (use `xvfb-run` on headless Linux). Pass `-DSR_COUNT_ALLOCATIONS=ON` with Clang to verify zero audio-thread allocations.
+`GoldenMidi` verifies MIDI remapping and state persistence against a recorded reference. `EditorMidi` drives the UI components and requires a display (use `xvfb-run` on headless Linux). Pass `-DSR_COUNT_ALLOCATIONS=ON` with Clang to verify zero allocations in `processBlock` and derived-step calculation (when the host's `MidiBuffer` has sufficient capacity).
 
 ### License
 

@@ -190,11 +190,16 @@ class DeviceHub {
 
     DeviceHub(Source& topology, Preferences& policy) : session(topology, policy) {}
 
+    // Registers an instance. Becomes active automatically only when no other instance owns the device.
     void attach(Client client) {
         if (client == nullptr) return;
-        detach(client);
-        clients.push_back(client);
-        session.retarget(client);
+        if (std::find(clients.begin(), clients.end(), client) != clients.end()) return;
+        if (clients.empty()) {
+            clients.push_back(client);
+            session.retarget(client);
+        } else {
+            clients.insert(clients.begin(), client);
+        }
     }
 
     void detach(Client client) {

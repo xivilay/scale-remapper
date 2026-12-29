@@ -69,7 +69,10 @@ class AppearanceView final : public juce::Component {
         addChildComponent(statusLabel);
     }
 
-    std::function<void()> onClose, onChange, onLoad;
+    enum class Change { style, keyboards };
+
+    std::function<void()> onClose, onLoad;
+    std::function<void(Change)> onChange;
     std::function<void(bool)> onShowLumi, onAutoLoad;
     // Returns false and leaves the instance untouched when the settings are unusable.
     std::function<bool(const NavigationSettings&)> onKeys;
@@ -394,7 +397,7 @@ class AppearanceView final : public juce::Component {
             for (auto* choice : choices)
                 choice->setToggleState(choice->style == selected, juce::dontSendNotification);
             repaint();
-            onChange();
+            if (onChange) onChange(Change::style);
         };
         addAndMakeVisible(button);
     }
@@ -407,7 +410,7 @@ class AppearanceView final : public juce::Component {
             both.setToggleState(mode == Keyboards::both, juce::dontSendNotification);
             single.setToggleState(mode == Keyboards::single, juce::dontSendNotification);
             hidden.setToggleState(mode == Keyboards::hidden, juce::dontSendNotification);
-            onChange();
+            if (onChange) onChange(Change::keyboards);
         };
         addAndMakeVisible(button);
     }

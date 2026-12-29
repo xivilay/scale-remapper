@@ -138,9 +138,16 @@ struct NavigationSettings {
     // Anything missing, unknown or unusable restores the safe default: Off.
     static NavigationSettings fromState(const juce::ValueTree& state) {
         if (!state.hasType(stateType()) || state.getProperty("version").toString() != "1") return {};
+        if (!state.hasProperty("enabled") || !state.hasProperty("channel") ||
+            !state.hasProperty("previous") || !state.hasProperty("next"))
+            return {};
+        const auto enabledText = state.getProperty("enabled").toString().trim();
+        if (enabledText != "0" && enabledText != "1") return {};
+        const auto channelText = state.getProperty("channel").toString().trim();
+        if (channelText.isEmpty() || !channelText.containsOnly("0123456789") || channelText.length() > 2) return {};
         NavigationSettings result;
-        result.enabled = state.getProperty("enabled").toString().getIntValue() != 0;
-        result.channel = state.getProperty("channel").toString().getIntValue();
+        result.enabled = enabledText == "1";
+        result.channel = channelText.getIntValue();
         result.previous = state.getProperty("previous").toString().trim();
         result.next = state.getProperty("next").toString().trim();
         return result.problem().isEmpty() ? result : NavigationSettings{};
@@ -166,21 +173,40 @@ class PresetNavigation {
         next.previous = next.previous.trim();
         next.next = next.next.trim();
         if (next.problem().isNotEmpty()) return false;
-        bool toggled;
+        bool toggled = false;
         {
             const juce::ScopedLock lock(mutex);
             if (settings == next) return true;
             toggled = settings.enabled != next.enabled;
             settings = next;
+            // Commands queued under previous bindings/channel/enabled state must not apply later.
+            // Only the message thread reads the FIFO; invalidate by generation instead of popping here.
+            invalidate();
             publish(settings);
         }
-        if (toggled) {
-            // Commands from the previous on-period must not apply after a later re-enable.
-            while (pop()) {}
-            if (onEnabledChanged) onEnabledChanged(next.enabled);
-        }
+        if (toggled && onEnabledChanged) onEnabledChanged(next.enabled);
         return true;
     }
+
+    // Restores settings from host state and always invalidates any previously queued commands,
+    // even when the restored settings match the current ones.
+    void restore(NavigationSettings next) {
+        next.previous = next.previous.trim();
+        next.next = next.next.trim();
+        if (next.problem().isNotEmpty()) next = {};
+        bool toggled = false;
+        {
+            const juce::ScopedLock lock(mutex);
+            invalidate();
+            toggled = settings.enabled != next.enabled;
+            settings = next;
+            publish(settings);
+        }
+        if (toggled && onEnabledChanged) onEnabledChanged(next.enabled);
+    }
+
+    // Any thread. Marks every command currently in the FIFO as stale so the message-thread consumer drops it.
+    void invalidate() noexcept { generation.fetch_add(1, std::memory_order_acq_rel); }
 
     // Audio thread. -1 = Previous, +1 = Next, 0 = an ordinary key.
     int command(int channel, int key) const noexcept {
@@ -192,21 +218,31 @@ class PresetNavigation {
     }
     bool enabled() const noexcept { return active.load(); }
 
-    // Audio thread only. A full queue drops the newest command.
+    // Audio thread only (single producer). A full queue drops the newest command.
     void push(int direction) noexcept {
+        const auto gen = generation.load(std::memory_order_acquire);
         const auto slot = queue.write(1);
-        if (slot.blockSize1 == 1) commands[static_cast<size_t>(slot.startIndex1)] = static_cast<int8_t>(direction);
+        if (slot.blockSize1 == 1)
+            commands[static_cast<size_t>(slot.startIndex1)] = {gen, static_cast<int8_t>(direction)};
     }
 
-    // Message thread only.
+    // Message thread only (single consumer). Drops commands from invalidated generations.
     std::optional<int> pop() {
-        const auto slot = queue.read(1);
-        if (slot.blockSize1 != 1) return {};
-        return commands[static_cast<size_t>(slot.startIndex1)];
+        for (;;) {
+            const auto slot = queue.read(1);
+            if (slot.blockSize1 != 1) return {};
+            const auto entry = commands[static_cast<size_t>(slot.startIndex1)];
+            if (entry.generation == generation.load(std::memory_order_acquire)) return entry.direction;
+        }
     }
 
    private:
     static constexpr uint8_t previousRole = 1, nextRole = 2;
+
+    struct Command {
+        uint64_t generation = 0;
+        int8_t direction = 0;
+    };
 
     void publish(const NavigationSettings& next) {
         active = false;
@@ -219,10 +255,11 @@ class PresetNavigation {
 
     mutable juce::CriticalSection mutex;
     NavigationSettings settings;
+    std::atomic<uint64_t> generation{1};
     std::atomic<bool> active{false};
     std::atomic<int> controlChannel{0};
     std::array<std::atomic<uint8_t>, 128> roles{};
-    std::array<int8_t, 16> commands{};
+    std::array<Command, 16> commands{};
     juce::AbstractFifo queue{static_cast<int>(commands.size())};
 };
 

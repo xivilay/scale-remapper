@@ -23,6 +23,16 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$outdir"
 
+notices="$work/THIRD_PARTY_NOTICES.txt"
+bash "$root/scripts/packaging/collect-notices.sh" "$root" "$notices"
+
+embed_notices() {
+    local bundle="$1"
+    mkdir -p "$bundle/Contents/Resources"
+    cp "$root/LICENSE.md" "$bundle/Contents/Resources/LICENSE.md"
+    cp "$notices" "$bundle/Contents/Resources/THIRD_PARTY_NOTICES.txt"
+}
+
 build_component_pkg() {
     local id="$1"
     local src="$2"
@@ -32,7 +42,9 @@ build_component_pkg() {
     local plist="$work/plist-$id.plist"
 
     mkdir -p "$stage"
-    ditto "$src" "$stage/$(basename "$src")"
+    local staged_bundle="$stage/$(basename "$src")"
+    ditto "$src" "$staged_bundle"
+    embed_notices "$staged_bundle"
     pkgbuild --analyze --root "$stage" "$plist" >/dev/null
     /usr/libexec/PlistBuddy -c "Set :0:BundleIsRelocatable false" "$plist" 2>/dev/null \
         || /usr/libexec/PlistBuddy -c "Add :0:BundleIsRelocatable bool false" "$plist"
@@ -51,12 +63,14 @@ build_component_pkg "dev.xivilay.ScaleRemapper.au" "$au" "/Library/Audio/Plug-In
 
 mkdir -p "$work/resources"
 cp "$root/LICENSE.md" "$work/resources/LICENSE.txt"
+cp "$notices" "$work/resources/THIRD_PARTY_NOTICES.txt"
 
 cat > "$work/distribution.xml" <<EOF
 <?xml version="1.0" encoding="utf-8"?>
 <installer-gui-script minSpecVersion="2">
     <title>ScaleRemapper $version</title>
     <options customize="allow" require-scripts="false" hostArchitectures="arm64,x86_64"/>
+    <readme file="THIRD_PARTY_NOTICES.txt" mime-type="text/plain"/>
     <license file="LICENSE.txt" mime-type="text/plain"/>
     <choices-outline>
         <line choice="choice_standalone"/>
@@ -90,8 +104,11 @@ mkdir -p "$portable"
 ditto "$app" "$portable/ScaleRemapper.app"
 ditto "$vst3" "$portable/ScaleRemapper.vst3"
 ditto "$au" "$portable/ScaleRemapper.component"
+embed_notices "$portable/ScaleRemapper.app"
+embed_notices "$portable/ScaleRemapper.vst3"
+embed_notices "$portable/ScaleRemapper.component"
 cp "$root/LICENSE.md" "$portable/LICENSE.md"
-cp "$root/docs/THIRD_PARTY_NOTICES.md" "$portable/THIRD_PARTY_NOTICES.md"
+cp "$notices" "$portable/THIRD_PARTY_NOTICES.txt"
 ditto -c -k --sequesterRsrc --keepParent "$portable" "$outdir/ScaleRemapper-macOS.zip"
 
 echo "Built $outdir/ScaleRemapper-macOS.pkg and $outdir/ScaleRemapper-macOS.zip"

@@ -70,9 +70,9 @@ juce_add_plugin(${PROJECT_NAME}
     ICON_SMALL "${SRC_DIR}/icons/64.png"
     ICON_BIG "${SRC_DIR}/icons/512.png"
     FORMATS ${FORMATS}
-    AU_SANDBOX_SAFE TRUE  
+    AU_SANDBOX_SAFE TRUE
     BUNDLE_ID "dev.xivilay.scaleRemapper"
-    BLUETOOTH_PERMISSION_ENABLED TRUE 
+    BLUETOOTH_PERMISSION_ENABLED TRUE
     BLUETOOTH_PERMISSION_TEXT "Needed for bluetooth midi input devices"
 )
 
@@ -95,7 +95,7 @@ target_compile_definitions(${PROJECT_NAME} PRIVATE
 )
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
-    target_compile_definitions(${PROJECT_NAME} PRIVATE 
+    target_compile_definitions(${PROJECT_NAME} PRIVATE
         JUCE_SILENCE_XCODE_15_LINKER_WARNING=1
     )
 endif()

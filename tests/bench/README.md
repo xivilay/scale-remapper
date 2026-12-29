@@ -27,8 +27,10 @@ cmake -S tests/bench/baseline -B build/baseline -DCMAKE_BUILD_TYPE=Release
 cmake --build build/baseline --config Release --target MidiBaseline
 host=build/baseline/MidiBaseline_artefacts/Release/MidiBaseline
 vst=build/ScaleRemapper_artefacts/Release/VST3/ScaleRemapper.vst3
-# x y: the button position in points from the window's top-left corner.
-python3 tests/bench/baseline/run.py "$host" "$vst" 168 72 build/baseline/test.filtergraph > build/baseline/samples.csv
+# x y: RootNext button center in points from the window's top-left corner
+# (112 407 for the default 550x750 Play layout; for a custom layout, run
+# `"$host" "$vst" --preview` or inspect the RootNext component bounds).
+python3 tests/bench/baseline/run.py "$host" "$vst" 112 407 build/baseline/test.filtergraph > build/baseline/samples.csv
 ```
 
 Do not interact with the window during a run and keep LUMI disconnected. Compare only runs on the same machine and the same host JUCE version.

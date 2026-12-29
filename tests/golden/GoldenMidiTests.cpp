@@ -783,7 +783,7 @@ void testAudioThreadNavigation() {
     const std::array<int, 7> major{2, 2, 1, 2, 2, 2, 1}, locrian{1, 2, 2, 1, 2, 2, 2};
 
     std::thread([&] { p.getParameters()[3]->setValue(0.0f); p.getParameters()[3]->sendValueChangedMessageToListeners(0.0f); }).join();
-    expectPitch("audio-thread navigation writes no interval parameter", writes.count == 0 && steps() == major, true);
+    expectPitch("audio-thread navigation writes no listener notification and updates parameter value", writes.count == 0 && steps() == locrian, true);
     expect("audio-thread navigation plays at once", process(p, {on(1, 50), off(7, 50)}), {on(1, 49), off(7, 49)});
     expectPitch("still no write after processing", writes.count == 0, true);
 
@@ -823,8 +823,7 @@ void testPendingSteps() {
     {
         MidiScaleRemapper p;
         p.getParameters()[6 + 6]->setValueNotifyingHost(3.0f / 11);  // interval6 = 4
-        automate(p, 1, 1.0f);                                         // 12 tones
-        automate(p, 1, 4.0f / 11);                                    // 5 tones, before any sync
+        automate(p, 1, 4.0f / 11);                                    // 5 tones: tail interval6 stays 4
         p.syncScale();
         expectPitch("a smaller scale keeps the custom tail", step(p, 6) == 4, true);
     }
@@ -835,7 +834,7 @@ void testPendingSteps() {
         automate(p, 3, 0.0f);  // Locrian: interval0 becomes 1
         MemoryBlock saved;
         std::thread([&] { p.getStateInformation(saved); }).join();
-        expectPitch("saving writes no parameter", writes.count == 0 && step(p, 0) == 2, true);
+        expectPitch("saving notifies no listener", writes.count == 0 && step(p, 0) == 1, true);
         for (auto* param : p.getParameters()) param->removeListener(&writes);
         MidiScaleRemapper q;
         q.setStateInformation(saved.getData(), static_cast<int>(saved.getSize()));
@@ -1070,15 +1069,19 @@ void testLumiHub() {
     lumi.events->handleProgramEvent(lumi, {{4, 2, 0}});
     expectPitch("device octave reaches the active instance", octave(*a) == 6, true);
 
-    hub.attach(B);  // A second window opens: it becomes active.
-    expectPitch("second instance becomes active", hub.active() == B && hub.instances() == 2, true);
+    hub.attach(B);  // Background sync on B does not steal focus from A.
+    expectPitch("background attach keeps A active", hub.active() == A && hub.instances() == 2, true);
+    lumi.events->handleProgramEvent(lumi, {{4, 1, 0}});
+    expectPitch("octave still goes to A after background attach", octave(*a) == 5 && octave(*b) == 4, true);
+    hub.activate(B);  // B's editor opens: it becomes active.
+    expectPitch("second instance becomes active on open", hub.active() == B && hub.instances() == 2, true);
     expectPitch("the new active instance gets the current lights request", hub.takeKeysRequest(B) && !hub.takeKeysRequest(A), true);
     hub.sendCommand(A, 22);
     expectPitch("an inactive instance cannot light the device", lumi.packets.size() == 1, true);
     hub.sendCommand(B, 33);
     expectPitch("the active one can", lumi.packets.size() == 2 && lumi.packets.back().values[0] == 33, true);
     lumi.events->handleProgramEvent(lumi, {{4, 0, 0}});
-    expectPitch("octave goes to B only", octave(*b) == 4 && octave(*a) == 6, true);
+    expectPitch("octave goes to B only", octave(*b) == 4 && octave(*a) == 5, true);
     lumi.events->handleProgramEvent(lumi, {{64, 1, 0}});
     expectPitch("Colors press goes to B only", !hub.takeColourToggle(A) && hub.takeColourToggle(B), true);
 
@@ -1095,6 +1098,7 @@ void testLumiHub() {
     expectPitch("an unknown instance cannot take over", hub.active() == B, true);
 
     hub.attach(C);
+    hub.activate(C);
     hub.detach(C);
     expectPitch("closing the active instance hands over to the previous one", hub.active() == B && hub.takeKeysRequest(B), true);
     hub.detach(A);
@@ -1105,7 +1109,7 @@ void testLumiHub() {
     hub.sendCommand(B, 44);
     const auto sent = lumi.packets.size();
     lumi.events->handleProgramEvent(lumi, {{4, 9, 0}});
-    expectPitch("no instance: events are dropped", lumi.packets.size() == sent && octave(*b) == 4 && octave(*a) == 6, true);
+    expectPitch("no instance: events are dropped", lumi.packets.size() == sent && octave(*b) == 4 && octave(*a) == 5, true);
     hub.attach(B);
     expectPitch("a new instance picks the device up again", hub.active() == B && hub.takeKeysRequest(B), true);
     hub.detach(B);
@@ -1170,7 +1174,8 @@ void testLumiFeed() {
     otherLayout.add(std::make_unique<AudioParameterInt>("baseOctave", "Base Octave", 0, 10, 4));
     AudioProcessorValueTreeState other(otherGraph, nullptr, "PARAMETERS", std::move(otherLayout));
     hub.attach(&params);
-    hub.attach(&other);  // The newest attached instance owns the device.
+    hub.attach(&other);
+    hub.activate(&other);  // The activated instance owns the device.
     lumi.loaded->handleProgramLoaded(lumi);
     struct Quiet {
         Hub& hub;
@@ -4249,6 +4254,349 @@ void writeExploreSnapshots(const File& folder) {
     }
 }
 
+void testPr10HeadlessRegressions() {
+    // #01: Concurrent getStateInformation + syncScale never produces mismatched mode/steps.
+    {
+        MidiScaleRemapper p;
+        p.prepareToPlay(48000, 64);
+        int mismatches = 0;
+        for (int iter = 0; iter < 400; ++iter) {
+            const float targetMode = (iter % 2 == 0) ? 0.0f : 0.17f;
+            std::thread writer([&] {
+                auto* param = p.getParameters()[3];
+                param->setValue(targetMode);
+                param->sendValueChangedMessageToListeners(targetMode);
+            });
+            writer.join();
+            MemoryBlock saved;
+            std::thread syncer([&] { p.syncScale(); });
+            p.getStateInformation(saved);
+            syncer.join();
+
+            MidiScaleRemapper q;
+            q.setStateInformation(saved.getData(), static_cast<int>(saved.getSize()));
+            q.prepareToPlay(48000, 64);
+            const auto expectedPitch = (iter % 2 == 0) ? 49 : 50;
+            const auto played = process(q, {on(1, 50), off(5, 50)});
+            if (played.size() != 2 || played[0].message.getNoteNumber() != expectedPitch) ++mismatches;
+            q.releaseResources();
+        }
+        expectPitch("concurrent save + syncScale never loses intervals", mismatches, 0);
+        p.releaseResources();
+    }
+
+    // #02: Same automation gives identical notes with or without a 20 Hz syncScale tick in between.
+    {
+        auto runSequence = [](bool tickBetween) {
+            MidiScaleRemapper p;
+            p.prepareToPlay(48000, 64);
+            // Off-message-thread mode = 0 (Locrian: interval0 = 1)
+            std::thread([&] {
+                p.getParameters()[3]->setValue(0.0f);
+                p.getParameters()[3]->sendValueChangedMessageToListeners(0.0f);
+            }).join();
+            if (tickBetween) p.syncScale();
+            // Simulate VST3 wrapper's equality check before setValueNotifyingHost(1/11) for interval0 = 2.
+            auto* interval0 = p.getParameters()[6];
+            const float twoNorm = 1.0f / 11.0f;
+            if (!approximatelyEqual(interval0->getValue(), twoNorm)) {
+                std::thread([&] { interval0->setValueNotifyingHost(twoNorm); }).join();
+            }
+            p.syncScale();
+            const auto out = process(p, {on(1, 50), off(5, 50)});
+            p.releaseResources();
+            return out.empty() ? -1 : out[0].message.getNoteNumber();
+        };
+        const int withoutTick = runSequence(false);
+        const int withTick = runSequence(true);
+        expectPitch("mode=0 then interval0=2 without tick plays 50", withoutTick, 50);
+        expectPitch("mode=0 then interval0=2 with tick matches without tick", withTick, withoutTick);
+
+        // Reverse order: interval0=2 (already 2 on Major) then mode=0 -> Locrian wins (49).
+        MidiScaleRemapper rev;
+        rev.prepareToPlay(48000, 64);
+        std::thread([&] {
+            rev.getParameters()[6]->setValueNotifyingHost(1.0f / 11.0f);
+            rev.getParameters()[3]->setValue(0.0f);
+            rev.getParameters()[3]->sendValueChangedMessageToListeners(0.0f);
+        }).join();
+        rev.syncScale();
+        const auto revOut = process(rev, {on(1, 50), off(5, 50)});
+        expectPitch("interval0=2 then mode=0 lets mode win", revOut.empty() ? -1 : revOut[0].message.getNoteNumber(), 49);
+        rev.releaseResources();
+    }
+
+    // #05: Queued Next/Previous commands are invalidated by restore (even with identical settings)
+    // and never popped from a background thread.
+    {
+        MidiScaleRemapper p;
+        p.prepareToPlay(48000, 64);
+        p.presetNavigation().set({true, 0, "C#", "D#"});
+        MemoryBlock saved;
+        p.getStateInformation(saved);
+        // Queue Next (D#4 = 63) on audio thread, then restore identical state before applyNavigation().
+        process(p, {on(0, 63), off(4, 63)});
+        p.setStateInformation(saved.getData(), static_cast<int>(saved.getSize()));
+        expectPitch("restore invalidates stale queued navigation command", p.applyNavigation(), 0);
+        const auto afterRestore = process(p, {on(0, 50), off(4, 50)});
+        expectPitch("scale stays Major after restore + applyNavigation", afterRestore.empty() ? -1 : afterRestore[0].message.getNoteNumber(), 50);
+
+        // Channel change while enabled also invalidates stale commands.
+        process(p, {on(0, 63), off(4, 63)});
+        p.presetNavigation().set({true, 2, "C#", "D#"});
+        expectPitch("channel change invalidates stale queued navigation command", p.applyNavigation(), 0);
+
+        // Background disable + re-enable keeps single-reader discipline and drops stale commands.
+        process(p, {on(0, 63, 2), off(4, 63, 2)});
+        std::thread([&] { p.presetNavigation().set({false, 2, "C#", "D#"}); }).join();
+        p.presetNavigation().set({true, 2, "C#", "D#"});
+        expectPitch("disable/re-enable drops prior queued command", p.applyNavigation(), 0);
+        p.releaseResources();
+    }
+
+    // #08: PresetLibrary::importFromJson supports stream-based import (used on iOS).
+    {
+        scale_remapper::ProfileFile::useFreshTestProfile();
+        scale_remapper::PresetLibrary lib;
+        scale_remapper::PresetLibrary::MergeReport report;
+        const String json = R"({"version":1,"presets":[{"name":"StreamScale","intervals":[3,2,2,3,2]}]})";
+        expectPitch("importFromJson succeeds", lib.importFromJson(json, report).wasOk(), true);
+        expectPitch("importFromJson added 1 preset", report.added, 1);
+    }
+
+    // #13: NavigationSettings::fromState rejects missing/non-numeric fields instead of enabling Any channel.
+    {
+        using Settings = scale_remapper::NavigationSettings;
+        auto makeValid = [] { return Settings{true, 3, "C#", "D#"}.toState(); };
+        {
+            auto s = makeValid();
+            s.removeProperty("channel", nullptr);
+            expectPitch("missing channel falls back to Off", Settings::fromState(s).enabled, false);
+        }
+        {
+            auto s = makeValid();
+            s.setProperty("channel", "abc", nullptr);
+            expectPitch("non-numeric channel falls back to Off", Settings::fromState(s).enabled, false);
+        }
+        {
+            auto s = makeValid();
+            s.setProperty("enabled", "2", nullptr);
+            expectPitch("enabled outside 0/1 falls back to Off", Settings::fromState(s).enabled, false);
+        }
+        {
+            auto s = makeValid();
+            s.setProperty("channel", 0, nullptr);
+            const auto parsed = Settings::fromState(s);
+            expectPitch("explicit channel 0 stays valid Any", parsed.enabled && parsed.channel == 0, true);
+        }
+    }
+}
+
+void testPr10EditorRegressions() {
+    auto findById = [](Component& root, const String& id) -> Component* {
+        if (root.getComponentID() == id) return &root;
+        for (int i = 0; i < root.getNumChildComponents(); ++i) {
+            auto* child = root.getChildComponent(i);
+            if (child->getComponentID() == id) return child;
+            if (auto* nested = child->findChildWithID(id)) return nested;
+        }
+        return nullptr;
+    };
+
+    // #03: Export overwrite confirmation for existing JSON, missing ext, other ext, cancel, and active profile protection.
+    {
+        scale_remapper::ProfileFile::useFreshTestProfile();
+        MidiScaleRemapper p;
+        std::unique_ptr<AudioProcessorEditor> base(p.createEditor());
+        auto* editor = dynamic_cast<CustomEditor*>(base.get());
+        editor->setVisible(true);
+        pressEditorButton(*editor, "Explore");
+        pressEditorButton(*editor, "ManagePresets", editor->findChildWithID("PresetFilters"));
+
+        const auto tempDir = File::getSpecialLocation(File::tempDirectory)
+                                 .getChildFile("sr-export-test-" + Uuid().toDashedString());
+        tempDir.createDirectory();
+        const auto mixJson = tempDir.getChildFile("mix.json");
+        mixJson.replaceWithText("prior");
+
+        // Existing .json without dialog confirmation -> arms overwrite, leaves bytes untouched.
+        editor->completePresetFileForTest(mixJson, true);
+        expectPitch("existing json untouched before confirmation", mixJson.loadFileAsString() == "prior", true);
+        // Cancel via ClosePresetActions leaves bytes untouched.
+        pressEditorButton(*editor, "ClosePresetActions", editor->findChildWithID("PresetActions"));
+        expectPitch("cancel overwrite leaves bytes untouched", mixJson.loadFileAsString() == "prior", true);
+
+        // Input without extension -> normalizes to mix.json, arms overwrite, leaves bytes untouched.
+        pressEditorButton(*editor, "ManagePresets", editor->findChildWithID("PresetFilters"));
+        editor->completePresetFileForTest(tempDir.getChildFile("mix"), true);
+        expectPitch("missing ext does not silently overwrite existing json", mixJson.loadFileAsString() == "prior", true);
+
+        // Input with different extension -> normalizes to mix.json, arms overwrite, leaves bytes untouched.
+        editor->completePresetFileForTest(tempDir.getChildFile("mix.txt"), true);
+        expectPitch("other ext does not silently overwrite existing json", mixJson.loadFileAsString() == "prior", true);
+
+        // Confirm overwrite by clicking ExportPresets while armed.
+        pressEditorButton(*editor, "ExportPresets", editor->findChildWithID("PresetActions"));
+        expectPitch("confirmed overwrite writes json", mixJson.loadFileAsString().contains("\"presets\""), true);
+
+        // Active profile presets.json cannot be overwritten as an export side effect.
+        scale_remapper::PresetLibrary profileLib;
+        scale_remapper::PresetLibrary::MergeReport mr;
+        profileLib.add({"KeepMe", {2, 2, 1, 2, 2, 2, 1}}, mr);
+        const auto beforeProfile = profileLib.path().loadFileAsString();
+        editor->completePresetFileForTest(profileLib.path().withFileExtension(""), true);
+        expectPitch("active profile file refused as export target", profileLib.path().loadFileAsString() == beforeProfile, true);
+
+        tempDir.deleteRecursively();
+    }
+
+    // #06: Open editor applies restored view state and does not write old view back on resize.
+    {
+        scale_remapper::ProfileFile::useFreshTestProfile();
+        MidiScaleRemapper p;
+        std::unique_ptr<AudioProcessorEditor> base(p.createEditor());
+        auto* editor = dynamic_cast<CustomEditor*>(base.get());
+        editor->setVisible(true);
+        pressEditorButton(*editor, "Explore");
+        editor->setSize(800, 800);
+        editor->timerCallback();
+        MemoryBlock exploreState;
+        p.getStateInformation(exploreState);
+
+        pressEditorButton(*editor, "Play");
+        editor->setSize(550, 750);
+        editor->timerCallback();
+
+        // Restore Explore 800x800 while editor stays open.
+        p.setStateInformation(exploreState.getData(), static_cast<int>(exploreState.getSize()));
+        editor->timerCallback();
+        expectPitch("open editor restores size from state", editor->getWidth() == 800 && editor->getHeight() == 800, true);
+        editor->setSize(560, 750);
+        editor->timerCallback();
+        MemoryBlock afterResize;
+        p.getStateInformation(afterResize);
+        auto xml = AudioProcessor::getXmlFromBinary(afterResize.getData(), static_cast<int>(afterResize.getSize()));
+        auto* viewXml = xml ? xml->getChildByName("EditorView") : nullptr;
+        expectPitch("resize after restore preserves restored exploring=1",
+                    viewXml != nullptr && viewXml->getIntAttribute("exploring", 0) == 1, true);
+    }
+
+    // #07: Host receives nonParameterStateChanged notifications for user edits, not open/restore.
+    {
+        scale_remapper::ProfileFile::useFreshTestProfile();
+        struct DirtyListener final : AudioProcessorListener {
+            int dirtyCount = 0;
+            void audioProcessorParameterChanged(AudioProcessor*, int, float) override {}
+            void audioProcessorChanged(AudioProcessor*, const ChangeDetails& details) override {
+                if (details.nonParameterStateChanged) ++dirtyCount;
+            }
+        } listener;
+        MidiScaleRemapper p;
+        p.addListener(&listener);
+        std::unique_ptr<AudioProcessorEditor> base(p.createEditor());
+        auto* editor = dynamic_cast<CustomEditor*>(base.get());
+        editor->setVisible(true);
+        editor->timerCallback();
+        expectPitch("opening editor does not mark host dirty", listener.dirtyCount, 0);
+
+        MemoryBlock clean;
+        p.getStateInformation(clean);
+        p.setStateInformation(clean.getData(), static_cast<int>(clean.getSize()));
+        editor->timerCallback();
+        expectPitch("restore does not mark host dirty", listener.dirtyCount, 0);
+
+        // Enable preset keys in Settings -> Keys.
+        pressEditorButton(*editor, "Settings");
+        auto* appearance = editor->findChildWithID("Appearance");
+        pressEditorButton(*editor, "KeysSettings", appearance);
+        pressEditorButton(*editor, "KeyCommands", appearance);
+        expectPitch("enabling preset keys notifies host dirty", listener.dirtyCount >= 1, true);
+
+        const int beforeColours = listener.dirtyCount;
+        pressEditorButton(*editor, "Done", appearance);
+        pressEditorButton(*editor, "Colours");
+        expectPitch("toggling Colours notifies host dirty", listener.dirtyCount > beforeColours, true);
+        p.removeListener(&listener);
+    }
+
+    // #09: Minimum window size 460x620 with Details + FilterTones + "blues" keeps >= 1 full result row.
+    {
+        scale_remapper::ProfileFile::useFreshTestProfile();
+        MidiScaleRemapper p;
+        std::unique_ptr<AudioProcessorEditor> base(p.createEditor());
+        auto* editor = dynamic_cast<CustomEditor*>(base.get());
+        editor->setVisible(true);
+        editor->setSize(460, 620);
+        pressEditorButton(*editor, "Explore");
+        pressEditorButton(*editor, "Details");
+        pressEditorButton(*editor, "FilterTones", editor->findChildWithID("PresetFilters"));
+        auto* search = dynamic_cast<TextEditor*>(findById(*editor, "Search"));
+        if (search != nullptr) {
+            search->setText("blues", false);
+            search->onTextChange();
+        }
+        editor->resized();
+        auto* browser = findById(*editor, "Browser");
+        expectPitch("460x620 Explore search reserves at least one full row (46px)",
+                    browser != nullptr && browser->getHeight() >= 46, true);
+        editor->setSize(460, 680);
+        editor->resized();
+        expectPitch("460x680 Explore search reserves at least one full row (46px)",
+                    browser != nullptr && browser->getHeight() >= 46, true);
+    }
+
+    // #14: Unnamed presets and explicit "Untitled scale" are distinguishable in ComboBox and delete confirmation.
+    {
+        scale_remapper::ProfileFile::useFreshTestProfile();
+        scale_remapper::PresetLibrary lib;
+        scale_remapper::PresetLibrary::MergeReport mr;
+        lib.add({"", {6, 6}}, mr);
+        lib.add({"", {4, 4, 4}}, mr);
+        lib.add({"Untitled scale", {2, 2, 1, 2, 2, 2, 1}}, mr);
+
+        MidiScaleRemapper p;
+        std::unique_ptr<AudioProcessorEditor> base(p.createEditor());
+        auto* editor = dynamic_cast<CustomEditor*>(base.get());
+        editor->setVisible(true);
+        pressEditorButton(*editor, "Explore");
+        pressEditorButton(*editor, "ManagePresets", editor->findChildWithID("PresetFilters"));
+        auto* actions = editor->findChildWithID("PresetActions");
+        auto* combo = dynamic_cast<ComboBox*>(findById(*actions, "UserPresetList"));
+        expectPitch("all 3 presets listed", combo != nullptr && combo->getNumItems() == 3, true);
+        if (combo != nullptr && combo->getNumItems() == 3) {
+            const auto a = combo->getItemText(0), b = combo->getItemText(1), c = combo->getItemText(2);
+            expectPitch("unnamed presets have distinct labels with intervals",
+                        a != b && b != c && a != c && a.contains("6 6") && b.contains("4 4 4") && c.contains("2 2 1 2 2 2 1"), true);
+            combo->setSelectedId(1, sendNotificationSync);
+            pressEditorButton(*editor, "DeletePreset", actions);
+            auto* report = dynamic_cast<TextEditor*>(findById(*actions, "PresetReport"));
+            expectPitch("delete confirmation includes intervals", report != nullptr && report->getText().contains("6 6"), true);
+        }
+    }
+
+    // #15: Changing style in window B does not overwrite keyboard layout chosen in window A.
+    {
+        scale_remapper::ProfileFile::useFreshTestProfile();
+        MidiScaleRemapper pA, pB;
+        std::unique_ptr<AudioProcessorEditor> baseA(pA.createEditor());
+        std::unique_ptr<AudioProcessorEditor> baseB(pB.createEditor());
+        auto* edA = dynamic_cast<CustomEditor*>(baseA.get());
+        auto* edB = dynamic_cast<CustomEditor*>(baseB.get());
+        edA->setVisible(true);
+        edB->setVisible(true);
+
+        pressEditorButton(*edA, "Settings");
+        pressEditorButton(*edA, "SingleKeyboard", edA->findChildWithID("Appearance"));
+
+        pressEditorButton(*edB, "Settings");
+        pressEditorButton(*edB, "Star", edB->findChildWithID("Appearance"));
+
+        scale_remapper::AppearancePreferences prefs;
+        expectPitch("independent window edits keep both Star and Single",
+                    prefs.miniStyle() == "star" && prefs.keyboards() == "single", true);
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc == 3 && String(argv[1]) == "--snapshots") {
         writeExploreSnapshots(File::getCurrentWorkingDirectory().getChildFile(argv[2]));
@@ -4256,7 +4604,7 @@ int main(int argc, char** argv) {
     }
     if (argc == 2 && String(argv[1]) == "--editor") {
         testEditorNavigation();
-        { ScopedJuceInitialiser_GUI gui; testPresetFilterPersistence(); testPresetActions(); testPresetManagement(); testPresetNavigation(); }
+        { ScopedJuceInitialiser_GUI gui; testPresetFilterPersistence(); testPresetActions(); testPresetManagement(); testPresetNavigation(); testPr10EditorRegressions(); }
         std::printf("PASS=%d FAIL=%d\n", passes, failures);
         return failures == 0 ? 0 : 1;
     }
@@ -4298,6 +4646,7 @@ int main(int argc, char** argv) {
     testBufferGrowth();
     testPreviewMidi();
     testHostStop();
+    testPr10HeadlessRegressions();
     std::printf("PASS=%d FAIL=%d\n", passes, failures);
     return failures == 0 ? 0 : 1;
 }

@@ -31,9 +31,23 @@ class EditorViewState {
         const juce::ScopedLock lock(mutex);
         return values;
     }
-    void set(Values next) {
+    // Returns true when the sanitised values actually changed.
+    bool set(Values next) {
+        const juce::ScopedLock lock(mutex);
+        next = sanitised(next);
+        if (values == next) return false;
+        values = next;
+        return true;
+    }
+    // Called from setStateInformation. Bumps externalRevision so an open editor applies the restored view.
+    void restore(Values next) {
         const juce::ScopedLock lock(mutex);
         values = sanitised(next);
+        ++externalRevision;
+    }
+    uint64_t externalVersion() const {
+        const juce::ScopedLock lock(mutex);
+        return externalRevision;
     }
     // The Colors button on a LUMI keyboard acts on the instance, with or without a window.
     void toggleColours() {
@@ -91,6 +105,7 @@ class EditorViewState {
    private:
     mutable juce::CriticalSection mutex;
     Values values;
+    uint64_t externalRevision = 0;
 };
 }  // namespace scale_remapper
 
@@ -109,6 +124,7 @@ class CustomEditor final : public juce::AudioProcessorEditor, private juce::Time
         : AudioProcessorEditor(proc), params(parameters), scale(state), savedFilters(filterState), navigation(keys),
           savedView(viewState), mediator(lumi) {
         mediator.activate();  // A window just opened for this instance: it owns the device now.
+        appliedViewVersion = savedView.externalVersion();
         const auto remembered = savedView.get();
         colours = lastColours = remembered.colours;
         fullSize = {remembered.fullWidth, remembered.fullHeight};
@@ -126,9 +142,11 @@ class CustomEditor final : public juce::AudioProcessorEditor, private juce::Time
         addChildComponent(modes);
         addChildComponent(filters);
         filters.onChange = [this](const scale_remapper::PresetQuery& query) {
+            const bool changed = !(query == savedFilters.get());
             savedFilters.set(query);
             observedQuery = query;
             refreshFilteredPresets();
+            if (changed) notifyNonParameterStateChanged();
         };
         filters.onResize = [this] { resized(); };
         browser.onChoice = [this](Choice next) { select(next); };
@@ -156,7 +174,7 @@ class CustomEditor final : public juce::AudioProcessorEditor, private juce::Time
             colours = !colours;
             auto now = savedView.get();
             now.colours = colours;
-            savedView.set(now);
+            if (savedView.set(now)) notifyNonParameterStateChanged();
         });
         bindPair(rootButtons, "Root", [this](int delta) { write("root", (root + delta + 12) % 12); });
         bindPair(tonesButtons, "Tones", [this](int delta) { select({(choice.tones - 1 + delta + 12) % 12 + 1, 0, 0}); });
@@ -204,12 +222,21 @@ class CustomEditor final : public juce::AudioProcessorEditor, private juce::Time
             mediator.loadProgram();
             timerCallback();
         };
-        appearance.onKeys = [this](const scale_remapper::NavigationSettings& next) { return navigation.set(next); };
+        appearance.onKeys = [this](const scale_remapper::NavigationSettings& next) {
+            const bool changed = !(next == navigation.get());
+            if (!navigation.set(next)) return false;
+            if (changed) notifyNonParameterStateChanged();
+            return true;
+        };
         appearance.currentKeys = [this] { return navigation.get(); };
         appearance.restore(appearancePreferences);
-        appearance.onChange = [this] {
+        appearance.onChange = [this](scale_remapper::AppearanceView::Change what) {
             // Best effort: a read-only profile must not stop the window from changing.
-            appearancePreferences.set(appearance.styleName(appearance.style()), appearance.keyboardsName(appearance.keyboards()));
+            // Write only the changed field so another open window's choice is preserved.
+            if (what == scale_remapper::AppearanceView::Change::style)
+                appearancePreferences.setMiniStyle(appearance.styleName(appearance.style()));
+            else
+                appearancePreferences.setKeyboards(appearance.keyboardsName(appearance.keyboards()));
             updateMiniOrbits();
             resized();
             repaint();
@@ -232,6 +259,7 @@ class CustomEditor final : public juce::AudioProcessorEditor, private juce::Time
             finishPresetOperation(result, report);
         };
         presetActions.onFile = [this](bool exporting) { choosePresetFile(exporting); };
+        presetActions.onConfirmOverwrite = [this](const juce::File& target) { exportPresetFile(target); };
         presetActions.onRename = [this](const PresetStore::Preset& target, juce::String newName) {
             changeUserPreset(presetStore.rename(target, newName), "Renamed");
         };
@@ -279,6 +307,10 @@ class CustomEditor final : public juce::AudioProcessorEditor, private juce::Time
     // Poll the processor directly. A refresh neither writes parameters nor
     // clears a dirty flag that could race with the last automation event.
     void timerCallback() override {
+        if (pendingHostNotify) {
+            pendingHostNotify = false;
+            notifyNonParameterStateChanged();
+        }
         reloadUserPresets(false);  // A save or import in another window or process.
         const auto query = savedFilters.get();
         if (!(query == observedQuery)) {
@@ -287,7 +319,20 @@ class CustomEditor final : public juce::AudioProcessorEditor, private juce::Time
             refreshFilteredPresets();
         }
         refreshLumi();
-        colours = savedView.get().colours;  // The LUMI button changes it in the processor.
+        const auto viewVersion = savedView.externalVersion();
+        if (viewVersion != appliedViewVersion) {
+            appliedViewVersion = viewVersion;
+            const auto restored = savedView.get();
+            const juce::ScopedValueSetter<bool> quiet(remember, false);
+            colours = restored.colours;
+            fullSize = {restored.fullWidth, restored.fullHeight};
+            compact.mappedFirst = restored.mappedFirst;
+            showExplore(restored.exploring);
+            if (getWidth() != restored.width || getHeight() != restored.height)
+                setBoundsConstrained(getBounds().withSize(restored.width, restored.height));
+        } else {
+            colours = savedView.get().colours;  // The LUMI button changes it in the processor.
+        }
         const auto pattern = scale.effectiveSteps();
         const int pitch = rootParameter.get();
         const bool active = enabledParameter.get();
@@ -474,23 +519,9 @@ class CustomEditor final : public juce::AudioProcessorEditor, private juce::Time
                               (counts.reason.isEmpty() ? juce::String() : "\n" + counts.reason) + detail);
     }
 
-    void importPresetFile(const juce::File& file) {
+    void importTextContent(const juce::String& content) {
         PresetStore::MergeReport counts;
-        if (!file.hasFileExtension("txt")) {
-            const auto result = presetStore.importFrom(file, counts);
-            finishPresetOperation(result, counts);
-            return;
-        }
-        if (!file.existsAsFile() || file.getSize() > 4 * 1024 * 1024) {
-            presetActions.display("Cannot read scales.txt or file exceeds size limit");
-            return;
-        }
-        juce::FileInputStream stream(file);
-        if (!stream.openedOk()) {
-            presetActions.display("Cannot read scales.txt");
-            return;
-        }
-        auto parsed = scale_remapper::ScaleImport::parse(stream.readEntireStreamAsString());
+        auto parsed = scale_remapper::ScaleImport::parse(content);
         using Reason = scale_remapper::ScaleImport::Reason;
         juce::StringArray errors;
         for (const auto& error : parsed.errors) {
@@ -508,38 +539,140 @@ class CustomEditor final : public juce::AudioProcessorEditor, private juce::Time
         finishPresetOperation(result, counts, detail);
     }
 
+    void importPresetFile(const juce::File& file) {
+        PresetStore::MergeReport counts;
+        if (!file.hasFileExtension("txt")) {
+            const auto result = presetStore.importFrom(file, counts);
+            finishPresetOperation(result, counts);
+            return;
+        }
+        if (!file.existsAsFile() || file.getSize() > 4 * 1024 * 1024) {
+            presetActions.display("Cannot read scales.txt or file exceeds size limit");
+            return;
+        }
+        juce::FileInputStream stream(file);
+        if (!stream.openedOk()) {
+            presetActions.display("Cannot read scales.txt");
+            return;
+        }
+        importTextContent(stream.readEntireStreamAsString());
+    }
+
+    void importPresetURL(const juce::URL& url) {
+        if (url.isEmpty()) return;
+        if (url.isLocalFile()) {
+            const auto local = url.getLocalFile();
+            if (local.existsAsFile()) {
+                importPresetFile(local);
+                return;
+            }
+        }
+        auto stream = url.createInputStream(juce::URL::InputStreamOptions(juce::URL::ParameterHandling::inAddress));
+        if (stream == nullptr) {
+            presetActions.display("Cannot read preset document");
+            return;
+        }
+        juce::MemoryBlock bytes;
+        constexpr size_t maxBytes = 4 * 1024 * 1024;
+        stream->readIntoMemoryBlock(bytes, static_cast<ssize_t>(maxBytes + 1));
+        if (bytes.getSize() == 0 || bytes.getSize() > maxBytes) {
+            presetActions.display("Cannot read preset document or file exceeds size limit");
+            return;
+        }
+        const auto content = juce::String::fromUTF8(static_cast<const char*>(bytes.getData()), static_cast<int>(bytes.getSize()));
+        if (url.getFileName().endsWithIgnoreCase(".txt")) {
+            importTextContent(content);
+            return;
+        }
+        PresetStore::MergeReport counts;
+        const auto result = presetStore.importFromJson(content, counts);
+        finishPresetOperation(result, counts);
+    }
+
+    void exportPresetFile(const juce::File& target) {
+        const auto result = presetStore.exportTo(target);
+        presetActions.display(result.wasOk() ? "Library exported" : result.getErrorMessage());
+    }
+
     void choosePresetFile(bool exporting) {
         if (fileDialogActive) return;
+        presetActions.disarmOverwrite();
+        juce::File initialFile;
+       #if JUCE_IOS
+        if (exporting) {
+            if (stagedExportFile != juce::File{}) stagedExportFile.deleteFile();
+            stagedExportFile = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                                   .getChildFile("ScaleRemapper-presets.json");
+            const auto staged = presetStore.exportTo(stagedExportFile);
+            if (staged.failed()) {
+                stagedExportFile.deleteFile();
+                stagedExportFile = juce::File{};
+                presetActions.display(staged.getErrorMessage());
+                return;
+            }
+            initialFile = stagedExportFile;
+        }
+       #endif
         fileDialogActive = true;
+       #if defined(SR_TEST_BUILD)
+        constexpr bool useNativeDialog = false; // Exercise teardown without creating a native OS dialog in CTest.
+       #else
+        constexpr bool useNativeDialog = true;
+       #endif
         fileChooser = std::make_unique<juce::FileChooser>(exporting ? "Export presets" : "Import presets",
-            juce::File{}, exporting ? "*.json" : "*.json;*.txt",
-           #if defined(SR_TEST_BUILD)
-            false, // Exercise teardown without creating a native OS dialog in CTest.
-           #else
-            true,
-           #endif
-            false, this);
+            initialFile, exporting ? "*.json" : "*.json;*.txt", useNativeDialog, false, this);
         using Browser = juce::FileBrowserComponent;
-        fileChooser->launchAsync(Browser::canSelectFiles | (exporting ? Browser::saveMode : Browser::openMode),
+        const int flags = Browser::canSelectFiles |
+                          (exporting ? (Browser::saveMode | Browser::warnAboutOverwriting) : Browser::openMode);
+        fileChooser->launchAsync(flags,
             [safe = juce::Component::SafePointer<CustomEditor>(this), exporting](const juce::FileChooser& chooser) {
                 if (safe == nullptr) return;
                 safe->fileDialogActive = false;
-                safe->completePresetFile(chooser.getResult(), exporting);
+               #if JUCE_IOS
+                if (safe->stagedExportFile != juce::File{}) {
+                    safe->stagedExportFile.deleteFile();
+                    safe->stagedExportFile = juce::File{};
+                }
+                if (exporting) {
+                    if (safe->presetActions.isVisible() && !chooser.getURLResult().isEmpty())
+                        safe->presetActions.display("Library exported");
+                    return;
+                }
+                if (safe->presetActions.isVisible()) safe->importPresetURL(chooser.getURLResult());
+                return;
+               #else
+                const auto result = chooser.getResult();
+                const bool confirmedByDialog = exporting && useNativeDialog && result.hasFileExtension("json");
+                safe->completePresetFile(result, exporting, confirmedByDialog);
+               #endif
             });
     }
 
-    void completePresetFile(const juce::File& file, bool exporting) {
+    void completePresetFile(const juce::File& file, bool exporting, bool confirmedByDialog = false) {
         if (!presetActions.isVisible() || file == juce::File{}) return;
         if (exporting) {
-            const auto result = presetStore.exportTo(file.hasFileExtension("json") ? file : file.withFileExtension("json"));
-            presetActions.display(result.wasOk() ? "Library exported" : result.getErrorMessage());
+            const auto target = file.hasFileExtension("json") ? file : file.withFileExtension("json");
+            if (target == presetStore.path()) {
+                presetActions.display("Choose a destination outside the active preset library");
+                return;
+            }
+            if (target.exists() && !confirmedByDialog) {
+                presetActions.armOverwrite(target);
+                return;
+            }
+            exportPresetFile(target);
         } else importPresetFile(file);
     }
 
     void closePresetActions() {
+        presetActions.disarmOverwrite();
         presetActions.setVisible(false);
         fileChooser.reset();
         fileDialogActive = false;
+        if (stagedExportFile != juce::File{}) {
+            stagedExportFile.deleteFile();
+            stagedExportFile = juce::File{};
+        }
         if (auto* manage = filters.findChildWithID("ManagePresets"); manage != nullptr && manage->isShowing())
             manage->grabKeyboardFocus();
     }
@@ -572,9 +705,13 @@ class CustomEditor final : public juce::AudioProcessorEditor, private juce::Time
         if (const auto next = browser.adjacent(choice, direction)) select(*next);
     }
 
+    void notifyNonParameterStateChanged() {
+        processor.updateHostDisplay(juce::AudioProcessor::ChangeDetails{}.withNonParameterStateChanged(true));
+    }
+
     // Copies what this window shows into the instance, so the next window (or a saved project) opens the same.
     // Not before construction has finished: the first layouts are not the user's choice.
-    void rememberView() {
+    void rememberView(bool immediateNotify = false) {
         if (!remember) return;
         auto now = savedView.get();
         now.width = getWidth();
@@ -583,12 +720,18 @@ class CustomEditor final : public juce::AudioProcessorEditor, private juce::Time
         now.fullHeight = fullSize.y;
         now.exploring = exploring;
         now.mappedFirst = compact.mappedFirst;
-        savedView.set(now);
+        if (!savedView.set(now)) return;
+        if (immediateNotify) {
+            pendingHostNotify = false;
+            notifyNonParameterStateChanged();
+        } else {
+            pendingHostNotify = true;
+        }
     }
 
     void showMappedFirst(bool mapped) {
         compact.mappedFirst = mapped;
-        rememberView();
+        rememberView(true);
         resized();
         repaint();
     }
@@ -628,7 +771,7 @@ class CustomEditor final : public juce::AudioProcessorEditor, private juce::Time
 
     void showExplore(bool show) {
         exploring = show;
-        rememberView();
+        rememberView(true);
         playButton.setToggleState(!show, juce::dontSendNotification);
         exploreButton.setToggleState(show, juce::dontSendNotification);
         detailsButton.setToggleState(expanded, juce::dontSendNotification);
@@ -800,10 +943,12 @@ class CustomEditor final : public juce::AudioProcessorEditor, private juce::Time
     scale_remapper::PresetActions presetActions;
     bool fileDialogActive = false;
     std::unique_ptr<juce::FileChooser> fileChooser;
+    juce::File stagedExportFile;
     Choice choice{7, 0, 1};
     int root = 0;
     scale_remapper::EditorViewState& savedView;
-    bool remember = false;
+    uint64_t appliedViewVersion = 0;
+    bool remember = false, pendingHostNotify = false;
     bool enabled = true, colours = true, lastColours = true;
     std::array<int, 12> lastSteps{};
     juce::String intervals;

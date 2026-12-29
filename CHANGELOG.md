@@ -20,7 +20,7 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
-* Host automation of scale parameters is lock-free and allocation-free on the audio thread
+* Audio-thread scale derivation and `processBlock` avoid heap allocations (given sufficient host `MidiBuffer` capacity) and defer interval parameter notifications to the message thread
 * Backward-compatible state restoration for projects created with 0.7.6
 
 ### Removed

@@ -118,19 +118,33 @@ jobs:
 
       - name: Package (Mac)
         if: runner.os == 'macOS'
-        run: bash scripts/packaging/macos-pkg.sh "$BUILD_DIR/$PROJECT_NAME""_artefacts/$BUILD_TYPE" "$DIST_DIR" "${{ steps.version.outputs.value }}"
+        run: |
+          bash scripts/packaging/macos-pkg.sh "$BUILD_DIR/$PROJECT_NAME""_artefacts/$BUILD_TYPE" "$DIST_DIR" "${{ steps.version.outputs.value }}"
+          # Verify both .pkg and .zip carry full third-party notices.
+          unzip -p "$DIST_DIR/ScaleRemapper-macOS.zip" "ScaleRemapper-macOS/THIRD_PARTY_NOTICES.txt" | grep -q "ROLI Ltd"
+          unzip -p "$DIST_DIR/ScaleRemapper-macOS.zip" "ScaleRemapper-macOS/THIRD_PARTY_NOTICES.txt" | grep -q "Steinberg Media Technologies"
+          unzip -l "$DIST_DIR/ScaleRemapper-macOS.zip" | grep -q "ScaleRemapper-macOS/LICENSE.md"
+          pkg_check=$(mktemp -d)
+          pkgutil --expand "$DIST_DIR/ScaleRemapper-macOS.pkg" "$pkg_check/expanded"
+          grep -q "ROLI Ltd" "$pkg_check/expanded/Resources/THIRD_PARTY_NOTICES.txt"
+          grep -q "Steinberg Media Technologies" "$pkg_check/expanded/Resources/THIRD_PARTY_NOTICES.txt"
+          rm -rf "$pkg_check"
 
       - name: Package (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path "$env:DIST_DIR" | Out-Null
+          $notices = Join-Path $env:RUNNER_TEMP "THIRD_PARTY_NOTICES.txt"
+          bash scripts/packaging/collect-notices.sh . "$notices"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $artefacts = Join-Path $env:BUILD_DIR "${env:PROJECT_NAME}_artefacts\$env:BUILD_TYPE"
           & iscc `
             "/DAppVersion=${{ steps.version.outputs.value }}" `
             "/DArtefactsDir=$artefacts" `
             "/DSourceRoot=$env:GITHUB_WORKSPACE" `
             "/DOutputDir=$env:DIST_DIR" `
+            "/DNoticesFile=$notices" `
             scripts\packaging\windows.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -140,8 +154,22 @@ jobs:
           Copy-Item (Join-Path $artefacts "Standalone\ScaleRemapper.exe") $portable
           Copy-Item -Recurse (Join-Path $artefacts "VST3\ScaleRemapper.vst3") $portable
           Copy-Item -Recurse (Join-Path $artefacts "LV2\ScaleRemapper.lv2") $portable
-          Copy-Item "LICENSE.md", "docs\THIRD_PARTY_NOTICES.md" $portable
+          Copy-Item "LICENSE.md" $portable
+          Copy-Item "$notices" (Join-Path $portable "THIRD_PARTY_NOTICES.txt")
           Compress-Archive -Path $portable -DestinationPath (Join-Path $env:DIST_DIR "ScaleRemapper-Windows.zip") -Force
+          # Verify archive contains full notices.
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [System.IO.Compression.ZipFile]::OpenRead((Join-Path $env:DIST_DIR "ScaleRemapper-Windows.zip"))
+          try {
+            $entry = $zip.GetEntry("ScaleRemapper-Windows/THIRD_PARTY_NOTICES.txt")
+            if (-not $entry) { throw "Missing THIRD_PARTY_NOTICES.txt in Windows zip" }
+            $reader = New-Object System.IO.StreamReader($entry.Open())
+            $text = $reader.ReadToEnd()
+            $reader.Close()
+            if ($text -notmatch "ROLI Ltd" -or $text -notmatch "Steinberg Media Technologies") {
+              throw "Incomplete THIRD_PARTY_NOTICES.txt in Windows zip"
+            }
+          } finally { $zip.Dispose() }
 
       - name: Package (Linux)
         if: runner.os == 'Linux'
@@ -155,8 +183,31 @@ jobs:
           cp -R "$artefacts/VST3/$PROJECT_NAME.vst3" "$stage/"
           cp -R "$artefacts/LV2/$PROJECT_NAME.lv2" "$stage/"
           install -m 755 scripts/packaging/linux-install.sh "$stage/install.sh"
-          cp LICENSE.md docs/THIRD_PARTY_NOTICES.md "$stage/"
+          cp LICENSE.md "$stage/"
+          bash scripts/packaging/collect-notices.sh . "$stage/THIRD_PARTY_NOTICES.txt"
           tar -czf "$DIST_DIR/ScaleRemapper-Linux.tar.gz" -C "$RUNNER_TEMP" ScaleRemapper-Linux
+          # Verify notices and installer rollback in a disposable HOME.
+          tar -xOzf "$DIST_DIR/ScaleRemapper-Linux.tar.gz" ScaleRemapper-Linux/THIRD_PARTY_NOTICES.txt | grep -q "ROLI Ltd"
+          tar -xOzf "$DIST_DIR/ScaleRemapper-Linux.tar.gz" ScaleRemapper-Linux/THIRD_PARTY_NOTICES.txt | grep -q "Steinberg Media Technologies"
+          test_home=$(mktemp -d)
+          broken=$(mktemp -d)
+          trap 'rm -rf "$test_home" "$broken"' EXIT
+          HOME="$test_home" bash "$stage/install.sh"
+          test -f "$test_home/.local/bin/ScaleRemapper"
+          test -d "$test_home/.vst3/ScaleRemapper.vst3"
+          test -d "$test_home/.lv2/ScaleRemapper.lv2"
+          echo "keep" > "$test_home/.vst3/ScaleRemapper.vst3/marker"
+          echo "keep" > "$test_home/.lv2/ScaleRemapper.lv2/marker"
+          cp "$stage/ScaleRemapper" "$broken/"
+          cp -R "$stage/ScaleRemapper.vst3" "$broken/"
+          install -m 755 "$stage/install.sh" "$broken/install.sh"
+          ! HOME="$test_home" bash "$broken/install.sh"
+          test -f "$test_home/.vst3/ScaleRemapper.vst3/marker"
+          test -f "$test_home/.lv2/ScaleRemapper.lv2/marker"
+          HOME="$test_home" bash "$stage/install.sh" --uninstall
+          test ! -e "$test_home/.local/bin/ScaleRemapper"
+          test ! -e "$test_home/.vst3/ScaleRemapper.vst3"
+          test ! -e "$test_home/.lv2/ScaleRemapper.lv2"
 
       - name: Upload desktop artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -194,7 +245,11 @@ jobs:
           mv \
             "${{ env.BUILD_DIR }}_${{ env.IOS_NAME }}/${{ env.PROJECT_NAME }}_artefacts/${{ env.BUILD_TYPE }}/Standalone/${{ env.PROJECT_NAME }}.app" \
             "${{ runner.temp }}/Payload/${{ env.PROJECT_NAME }}.app"
+          cp LICENSE.md "${{ runner.temp }}/Payload/${{ env.PROJECT_NAME }}.app/LICENSE.md"
+          bash scripts/packaging/collect-notices.sh . "${{ runner.temp }}/Payload/${{ env.PROJECT_NAME }}.app/THIRD_PARTY_NOTICES.txt"
           cmake -E chdir "${{ runner.temp }}" cmake -E tar cv "${{ runner.temp }}/${{ env.PROJECT_NAME }}-iOS.ipa" --format=zip Payload/
+          unzip -p "${{ runner.temp }}/${{ env.PROJECT_NAME }}-iOS.ipa" "Payload/${{ env.PROJECT_NAME }}.app/THIRD_PARTY_NOTICES.txt" | grep -q "ROLI Ltd"
+          unzip -p "${{ runner.temp }}/${{ env.PROJECT_NAME }}-iOS.ipa" "Payload/${{ env.PROJECT_NAME }}.app/THIRD_PARTY_NOTICES.txt" | grep -q "Steinberg Media Technologies"
 
       - name: Upload artifacts (iOS)
         if: runner.os == 'macOS'
