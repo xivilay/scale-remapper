@@ -152,6 +152,7 @@ jobs:
         run: bash scripts/patches/prepare-roli.sh
 
       - name: Configure CMake
+        id: configure
         shell: bash
         run: |
           if [ "$RUNNER_OS" != Windows ]; then ccache --zero-stats; fi
@@ -160,10 +161,12 @@ jobs:
             export DISPLAY=:99
           elif [ "$RUNNER_OS" = macOS ]; then
             args+=(-DCMAKE_OSX_DEPLOYMENT_TARGET=13.0)
-            # PRs exercise the native slice. Pushes, tags and manual runs
-            # must build both slices before publishing any Mac artifacts.
+            # Label PR downloads by native architecture; release files keep their names.
             if [ "$FULL_BUILD" = true ]; then
               args+=("-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64")
+              echo 'artifact_suffix=_universal' >> "$GITHUB_OUTPUT"
+            else
+              echo "artifact_suffix=_$(uname -m)" >> "$GITHUB_OUTPUT"
             fi
           fi
           cmake -S . -B "$BUILD_DIR" -DCMAKE_BUILD_TYPE="$BUILD_TYPE" "${args[@]}"
@@ -318,10 +321,9 @@ jobs:
           bash tests/packaging/linux-install.sh "$stage/install.sh"
 
       - name: Upload desktop artifacts
-        if: runner.os != 'macOS' || env.FULL_BUILD == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: ${{ env.PROJECT_NAME }}_${{ matrix.runner }}
+          name: ${{ env.PROJECT_NAME }}_${{ matrix.runner }}${{ steps.configure.outputs.artifact_suffix }}
           path: ${{ env.DIST_DIR }}/*
           if-no-files-found: error
           retention-days: 7
