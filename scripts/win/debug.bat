@@ -1,9 +1,6 @@
 @echo off
-set BUILD_DIR="../../build"
-set TARGET_TYPE=Debug
-
-rmdir build /s/q
-mkdir %BUILD_DIR%
-cd /d %BUILD_DIR%
-
-cmake -A x64 ../ -D CMAKE_BUILD_TYPE=%TARGET_TYPE% && cmake --build . --config %TARGET_TYPE%
+setlocal
+set "ROOT=%~dp0..\.."
+set "BUILD=%ROOT%\build\windows-debug"
+cmake -S "%ROOT%" -B "%BUILD%" -A x64 -D CMAKE_BUILD_TYPE=Debug && cmake --build "%BUILD%" --config Debug --target ScaleRemapperDev_Standalone ScaleRemapperDev_VST3
+exit /b %errorlevel%

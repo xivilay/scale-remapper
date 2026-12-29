@@ -1,9 +1,6 @@
 @echo off
-set BUILD_DIR="../../build"
-set TARGET_TYPE=Release
-
-rmdir build /s/q
-mkdir %BUILD_DIR%
-cd /d %BUILD_DIR%
-
-cmake -A x64 ../ -D CMAKE_BUILD_TYPE=%TARGET_TYPE% && cmake --build . --config %TARGET_TYPE%
+setlocal
+set "ROOT=%~dp0..\.."
+set "BUILD=%ROOT%\build\windows-release"
+cmake -S "%ROOT%" -B "%BUILD%" -A x64 -D CMAKE_BUILD_TYPE=Release && cmake --build "%BUILD%" --config Release --target ScaleRemapper_Standalone ScaleRemapper_VST3
+exit /b %errorlevel%

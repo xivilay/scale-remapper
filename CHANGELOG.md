@@ -1,6 +1,32 @@
 # Change Log
 All notable changes to this project will be documented in this file.
 
+## [1.0.0] - 2026-12-29
+
+### Added
+
+* Native JUCE 9 UI with Play, Explore (Atlas, search, tone-count filter, Modes), and Settings views
+* 494-scale verified 12-TET catalogue across 59 musical systems and 29 traditions
+* Personal preset library with save, rename, delete, JSON import/export, and legacy `scales.txt` import
+* Keyboard preset switching via two black keys (works with the plug-in window closed)
+* Per-instance UI state (window size, Colors, active view, filters) and per-user appearance preferences (Mini Orbit style, keyboard layout)
+* macOS `.pkg` and Windows `.exe` installers alongside portable archives
+
+### Changed
+
+* Upgraded JUCE from 7.0.9 to 9.0.7 and replaced the React/WebView UI with native JUCE Components
+* Switched project license to AGPLv3
+* ROLI LUMI device ownership is managed per processor instance, working even when the editor window is closed
+
+### Fixed
+
+* Host automation of scale parameters is lock-free and allocation-free on the audio thread
+* Backward-compatible state restoration for projects created with 0.7.6
+
+### Removed
+
+* Retired React/WebView UI (`ui/`, `external/react-juce`) and experimental Android build
+
 ## [0.7.6] - 2024-01-26
 
 ### Changed

@@ -1,9 +1,9 @@
 build
+build-ios/
+build_iOS/
+*_artefacts/
 dist
 sdk
 out
-android/.gradle
-android/.idea
-android/app/.cxx
-android/app/build
+.vscode/
 local.properties

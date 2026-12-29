@@ -2,111 +2,169 @@ name: CMake
 
 on:
   push:
-    tags:
-      - '*'
+    branches: [master, 'dev/**']
+    tags: ['v*']
   pull_request:
-    branches: [ master ]
+    branches: [master, 'dev/**']
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 env:
   BUILD_TYPE: Release
   BUILD_DIR: ${{ github.workspace }}/build
+  DIST_DIR: ${{ github.workspace }}/dist
   PROJECT_NAME: ScaleRemapper
   IOS_NAME: iOS
 
 jobs:
   build:
     strategy:
+      fail-fast: false
       matrix:
-        runner: ['windows', 'ubuntu', 'macos']
-    runs-on: ${{ matrix.runner }}-latest
+        include:
+          - runner: windows
+            image: windows-2022
+          - runner: ubuntu
+            image: ubuntu-22.04
+          - runner: macos
+            image: macos-15
+    runs-on: ${{ matrix.image }}
     name: ${{ matrix.runner }}
     steps:
       - name: Checkout Source Code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          token: ${{ secrets.GH_PAT }}
-          submodules: 'recursive'
+          persist-credentials: false
 
-      - name: Set Up Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: latest
+      - name: Initialise native dependencies
+        run: git submodule update --init
 
-      - name: Set Up Yarn
-        run: npm install -g yarn
+      - name: Select Xcode
+        if: runner.os == 'macOS'
+        run: sudo xcode-select --switch /Applications/Xcode_16.4.app/Contents/Developer
 
-      - name: Install UI Dependencies
-        working-directory: ./ui
-        run: yarn install
+      - name: Read project version
+        id: version
+        shell: bash
+        run: |
+          ver=$(sed -n 's/^set(VERSION "\([^"]*\)")/\1/p' CMakeLists.txt | head -n 1)
+          echo "value=$ver" >> "$GITHUB_OUTPUT"
 
-      - name: Build UI Bundle
-        working-directory: ./ui
-        run: yarn build
-        
+      - name: Record toolchain
+        shell: bash
+        run: |
+          cmake --version
+          if [ "$RUNNER_OS" = macOS ]; then
+            xcodebuild -version
+            xcrun --sdk macosx --show-sdk-version
+            xcrun --sdk iphoneos --show-sdk-version
+          fi
+
       - name: Install Linux Deps
         if: runner.os == 'Linux'
         run: |
-            sudo apt-get update &&  \
-            sudo apt install \
-              libasound2-dev \
-              libcurl4-openssl-dev \
-              libx11-dev \
-              libxinerama-dev \
-              libxext-dev \
-              libfreetype6-dev \
-              libwebkit2gtk-4.0-dev \
-              libglu1-mesa-dev
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libcurl4-openssl-dev libfontconfig1-dev \
+            libfreetype6-dev libgl1-mesa-dev libx11-dev libxcomposite-dev libxcursor-dev \
+            libxext-dev libxi-dev libxinerama-dev libxrandr-dev libxrender-dev xvfb xauth
 
-      - name: Patch Blocks
-        working-directory: ./external/roli_blocks_basics
-        run: git apply --reject --whitespace=fix -v ../../scripts/patches/roli.patch
-
-      - name: Patch React-Juce
-        working-directory: ./external/react-juce
-        run: git apply --reject --whitespace=fix -v ../../scripts/patches/react.patch
+      - name: Prepare ROLI Windows MIDI support
+        if: runner.os == 'Windows'
+        shell: bash
+        run: bash scripts/patches/prepare-roli.sh
 
       - name: Configure CMake
-        run: >
-          cmake
-          -B ${{ env.BUILD_DIR }}
-          -D CMAKE_BUILD_TYPE=${{ env.BUILD_TYPE }}
+        shell: bash
+        run: |
+          args=(-DSR_BUILD_TESTS=ON -DSR_COUNT_ALLOCATIONS=OFF)
+          if [ "$RUNNER_OS" = Linux ]; then
+            export DISPLAY=:99
+          elif [ "$RUNNER_OS" = macOS ]; then
+            # Intel Macs are supported: ship one binary with both slices.
+            args+=(-DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64")
+          fi
+          cmake -S . -B "$BUILD_DIR" -DCMAKE_BUILD_TYPE="$BUILD_TYPE" "${args[@]}"
 
       - name: Build
         run: >
           cmake
           --build ${{ env.BUILD_DIR }}
           --config ${{ env.BUILD_TYPE }}
+          --parallel
 
-      - name: Zip (Mac)
+      - name: Run MIDI and editor tests
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            xvfb-run -a ctest --test-dir "$BUILD_DIR" -C "$BUILD_TYPE" --no-tests=error --output-on-failure
+          else
+            ctest --test-dir "$BUILD_DIR" -C "$BUILD_TYPE" --no-tests=error --output-on-failure
+          fi
+
+      # The allocation counter needs the Clang ASan runtime and a native-only build, so it
+      # runs in its own build directory with just the test target. The main build stays OFF.
+      - name: Allocation counter (Mac)
         if: runner.os == 'macOS'
-        working-directory: ${{ env.BUILD_DIR }}/${{ env.PROJECT_NAME }}_artefacts/${{ env.BUILD_TYPE }}
-        run: >
-          cmake
-          -E tar cv ${{ env.BUILD_DIR }}/${{ env.PROJECT_NAME }}_${{ matrix.runner }}.7z
-          --format=7zip
-          Standalone/
-          VST3/${{ env.PROJECT_NAME }}.vst3
-          AU/${{ env.PROJECT_NAME }}.component
+        run: |
+          cmake -S . -B "$BUILD_DIR"_alloc -DCMAKE_BUILD_TYPE="$BUILD_TYPE" -DSR_BUILD_TESTS=ON -DSR_COUNT_ALLOCATIONS=ON
+          cmake --build "$BUILD_DIR"_alloc --config "$BUILD_TYPE" --target ScaleRemapperTests
+          ctest --test-dir "$BUILD_DIR"_alloc -C "$BUILD_TYPE" -R GoldenMidi --no-tests=error --output-on-failure
 
-      - name: Zip (non Mac)
-        if: runner.os != 'macOS'
-        working-directory: ${{ env.BUILD_DIR }}/${{ env.PROJECT_NAME }}_artefacts/${{ env.BUILD_TYPE }}
-        run: >
-          cmake
-          -E tar cv ${{ env.BUILD_DIR }}/${{ env.PROJECT_NAME }}_${{ matrix.runner }}.7z
-          --format=7zip
-          Standalone/
-          LV2/${{ env.PROJECT_NAME }}.lv2
-          VST3/${{ env.PROJECT_NAME }}.vst3
+      - name: Check universal binaries (Mac)
+        if: runner.os == 'macOS'
+        run: bash scripts/osx/check-universal.sh "$BUILD_DIR/$PROJECT_NAME""_artefacts/$BUILD_TYPE" "$PROJECT_NAME"
 
-      - name: Upload artifacts
-        uses: actions/upload-artifact@v4
+      - name: Package (Mac)
+        if: runner.os == 'macOS'
+        run: bash scripts/packaging/macos-pkg.sh "$BUILD_DIR/$PROJECT_NAME""_artefacts/$BUILD_TYPE" "$DIST_DIR" "${{ steps.version.outputs.value }}"
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "$env:DIST_DIR" | Out-Null
+          $artefacts = Join-Path $env:BUILD_DIR "${env:PROJECT_NAME}_artefacts\$env:BUILD_TYPE"
+          & iscc `
+            "/DAppVersion=${{ steps.version.outputs.value }}" `
+            "/DArtefactsDir=$artefacts" `
+            "/DSourceRoot=$env:GITHUB_WORKSPACE" `
+            "/DOutputDir=$env:DIST_DIR" `
+            scripts\packaging\windows.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $portable = Join-Path $env:RUNNER_TEMP "ScaleRemapper-Windows"
+          if (Test-Path $portable) { Remove-Item -Recurse -Force $portable }
+          New-Item -ItemType Directory -Force -Path $portable | Out-Null
+          Copy-Item (Join-Path $artefacts "Standalone\ScaleRemapper.exe") $portable
+          Copy-Item -Recurse (Join-Path $artefacts "VST3\ScaleRemapper.vst3") $portable
+          Copy-Item -Recurse (Join-Path $artefacts "LV2\ScaleRemapper.lv2") $portable
+          Copy-Item "LICENSE.md", "docs\THIRD_PARTY_NOTICES.md" $portable
+          Compress-Archive -Path $portable -DestinationPath (Join-Path $env:DIST_DIR "ScaleRemapper-Windows.zip") -Force
+
+      - name: Package (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          mkdir -p "$DIST_DIR"
+          artefacts="$BUILD_DIR/${PROJECT_NAME}_artefacts/$BUILD_TYPE"
+          stage="$RUNNER_TEMP/ScaleRemapper-Linux"
+          rm -rf "$stage" && mkdir -p "$stage"
+          cp "$artefacts/Standalone/$PROJECT_NAME" "$stage/"
+          cp -R "$artefacts/VST3/$PROJECT_NAME.vst3" "$stage/"
+          cp -R "$artefacts/LV2/$PROJECT_NAME.lv2" "$stage/"
+          install -m 755 scripts/packaging/linux-install.sh "$stage/install.sh"
+          cp LICENSE.md docs/THIRD_PARTY_NOTICES.md "$stage/"
+          tar -czf "$DIST_DIR/ScaleRemapper-Linux.tar.gz" -C "$RUNNER_TEMP" ScaleRemapper-Linux
+
+      - name: Upload desktop artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ env.PROJECT_NAME }}_${{ matrix.runner }}
-          path: ${{ env.BUILD_DIR }}/${{ env.PROJECT_NAME }}_${{ matrix.runner }}.7z
+          path: ${{ env.DIST_DIR }}/*
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 7
 
       - name: Configure CMake (iOS)
         if: runner.os == 'macOS'
@@ -129,60 +187,54 @@ jobs:
           --config=${{ env.BUILD_TYPE }} \
           -- -allowProvisioningUpdates
 
-      - name: Prepare payload for .ipa (iOS)
+      - name: Package (iOS)
         if: runner.os == 'macOS'
         run: |
-          mkdir -p ${{ runner.temp }}/Payload
+          mkdir -p "${{ runner.temp }}/Payload"
           mv \
-            ${{ env.BUILD_DIR }}_${{ env.IOS_NAME }}/${{ env.PROJECT_NAME }}_artefacts/${{ env.BUILD_TYPE }}/Standalone/${{ env.PROJECT_NAME }}.app \
-            ${{ runner.temp }}/Payload/${{ env.PROJECT_NAME }}.app
-
-      - name: Zip (iOS)
-        if: runner.os == 'macOS'
-        working-directory: ${{ runner.temp }}
-        run: |
-          cmake \
-            -E tar cv ${{ runner.temp }}/${{ env.PROJECT_NAME }}.ipa \
-            --format=zip \
-              Payload/
+            "${{ env.BUILD_DIR }}_${{ env.IOS_NAME }}/${{ env.PROJECT_NAME }}_artefacts/${{ env.BUILD_TYPE }}/Standalone/${{ env.PROJECT_NAME }}.app" \
+            "${{ runner.temp }}/Payload/${{ env.PROJECT_NAME }}.app"
+          cmake -E chdir "${{ runner.temp }}" cmake -E tar cv "${{ runner.temp }}/${{ env.PROJECT_NAME }}-iOS.ipa" --format=zip Payload/
 
       - name: Upload artifacts (iOS)
         if: runner.os == 'macOS'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ env.PROJECT_NAME }}_${{ env.IOS_NAME }}
-          path: ${{ runner.temp }}/${{ env.PROJECT_NAME }}.ipa
+          path: ${{ runner.temp }}/${{ env.PROJECT_NAME }}-iOS.ipa
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 7
 
   release:
-    if: contains(github.ref, 'tags/v')
-    runs-on: ubuntu-latest
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
     needs: build
-    outputs: 
-        upload_url: ${{ steps.create_release.outputs.upload_url }}
     steps:
-    - name: Get Tag
-      id: tag
-      uses: dawidd6/action-get-tag@v1
-      with:
-        strip_v: true
+      - name: Get Tag
+        id: tag
+        uses: dawidd6/action-get-tag@727a6f0a561be04e09013531e73a3983a65e3479 # v1.1.0
+        with:
+          strip_v: true
 
-    - name: Checkout Source Code
-      uses: actions/checkout@v4
+      - name: Checkout Source Code
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
-    - name: Extract Release Notes
-      id: extract-release-notes
-      uses: ffurrer2/extract-release-notes@v1
+      - name: Extract Release Notes
+        id: extract-release-notes
+        uses: ffurrer2/extract-release-notes@f2dd00dec4102dbc6d7bdf804dfd85546dfa1f0b # v1.16.0
 
-    - name: Download All Artifacts
-      uses: actions/download-artifact@v4
+      - name: Download All Artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: release-assets
+          merge-multiple: true
 
-    - uses: ncipollo/release-action@v1
-      with:
-        artifacts: "${{ env.PROJECT_NAME }}*/*.(zip|7z)"
-        artifactContentType: application/zip
-        token: ${{ secrets.GH_RELEASE }}
-        name: ${{ steps.tag.outputs.tag }}
-        body: ${{ steps.extract-release-notes.outputs.release_notes }}
-        prerelease: true
+      - uses: ncipollo/release-action@339a81892b84b4eeb0f6e744e4574d79d0d9b8dd # v1.21.0
+        with:
+          artifacts: "release-assets/*"
+          token: ${{ secrets.GH_RELEASE }}
+          name: ${{ steps.tag.outputs.tag }}
+          body: ${{ steps.extract-release-notes.outputs.release_notes }}
+          prerelease: ${{ contains(steps.tag.outputs.tag, '-') }}

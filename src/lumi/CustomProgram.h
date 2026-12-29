@@ -1,17 +1,24 @@
 #pragma once
 
+#include "Protocol.h"
+
 class CustomProgram : public roli::Block::Program {
    public:
     CustomProgram(roli::Block& b) : Program(b) {}
 
-    String getLittleFootProgram() override {
-        return R"littlefoot(
-        const int max = 64;
-        const int rootId = 27;
-        const int globalKeyColor = 34;
-        const int rootKeyColor = 35;
-        const int octaveId = 4;
-        const int colorModeId = 64;
+    juce::String getLittleFootProgram() override { return buildSource(); }
+
+    static juce::String buildSource() {
+        using namespace scale_remapper::lumi;
+        juce::String source;
+        source << "\n        const int rootId = " << rootId << ";"
+               << "\n        const int globalKeyColor = " << globalKeyColor << ";"
+               << "\n        const int rootKeyColor = " << rootKeyColor << ";"
+               << "\n        const int octaveId = " << octaveId << ";"
+               << "\n        const int minOctave = " << minOctave << ";"
+               << "\n        const int maxOctave = " << maxOctave << ";"
+               << "\n        const int colorModeId = " << colorModeId << ";";
+        source << R"littlefoot(
         int dimKeyColor;
         int keyColor;
         int rootColor;
@@ -29,7 +36,9 @@ class CustomProgram : public roli::Block::Program {
             keyColor = getLocalConfig(globalKeyColor);
             rootColor = getLocalConfig(rootKeyColor);
             root = getLocalConfig(rootId);
-            octave = getLocalConfig(octaveId);
+            int storedOctave = getLocalConfig(octaveId);
+            octave = clamp(minOctave, maxOctave, storedOctave);
+            if (octave != storedOctave) setLocalConfig(octaveId, octave);
             sendMessageToHost(octaveId, octave, 0);
             initColors();
             initWhiteKeys();
@@ -126,16 +135,11 @@ class CustomProgram : public roli::Block::Program {
         }
         void handleButtonDown (int index) {
             if (index == 1 || index == 2) {
-                int nextOctave;
-                if (index == 1) {
-                    nextOctave = --octave;
-                }
-                if (index == 2) {
-                    nextOctave = ++octave;
-                }
-                if (nextOctave < -4 || nextOctave > 8) return;
-                setLocalConfig(octaveId, nextOctave);
-                sendMessageToHost(octaveId, nextOctave, 0);
+                int nextOctave = index == 1 ? octave - 1 : octave + 1;
+                if (nextOctave < minOctave || nextOctave > maxOctave) return;
+                octave = nextOctave;
+                setLocalConfig(octaveId, octave);
+                sendMessageToHost(octaveId, octave, 0);
             }
         }
 
@@ -146,6 +150,7 @@ class CustomProgram : public roli::Block::Program {
             }
         }
         )littlefoot";
+        return source;
     }
 
    private:
