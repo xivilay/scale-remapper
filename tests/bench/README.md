@@ -29,7 +29,7 @@ host=build/baseline/MidiBaseline_artefacts/Release/MidiBaseline
 vst=build/ScaleRemapper_artefacts/Release/VST3/ScaleRemapper.vst3
 # x y: RootNext button center in points from the window's top-left corner
 # (112 407 for the default 550x750 Play layout; for a custom layout, run
-# `"$host" "$vst" --preview` or inspect the RootNext component bounds).
+# `"$host" "$vst" preview.png` or inspect the RootNext component bounds).
 python3 tests/bench/baseline/run.py "$host" "$vst" 112 407 build/baseline/test.filtergraph > build/baseline/samples.csv
 ```
 

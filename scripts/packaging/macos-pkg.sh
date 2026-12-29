@@ -31,6 +31,15 @@ embed_notices() {
     mkdir -p "$bundle/Contents/Resources"
     cp "$root/LICENSE.md" "$bundle/Contents/Resources/LICENSE.md"
     cp "$notices" "$bundle/Contents/Resources/THIRD_PARTY_NOTICES.txt"
+    # Adding resources breaks the seal of a signed bundle, so seal it again (ad hoc, or with the
+    # identity in SR_CODESIGN_IDENTITY for a release build). An unsigned bundle stays unsigned.
+    if codesign -d "$bundle" >/dev/null 2>&1; then
+        codesign --force --sign "${SR_CODESIGN_IDENTITY:--}" --timestamp=none "$bundle" >/dev/null 2>&1
+        if ! codesign --verify --strict "$bundle" 2>/dev/null; then
+            echo "bundle signature invalid after adding notices: $bundle" >&2
+            exit 1
+        fi
+    fi
 }
 
 build_component_pkg() {

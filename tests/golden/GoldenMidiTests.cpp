@@ -5,8 +5,11 @@ using juce::readLittleEndianBitsInBuffer;
 }
 #include <JuceHeader.h>
 
+#include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <functional>
+#include <memory>
 #include <map>
 #include <optional>
 #include <set>
@@ -750,18 +753,22 @@ void testScaleState(MidiScaleRemapper& p, CustomEditor* editor = nullptr) {
 struct ConcurrentNavigation : AudioProcessorParameter::Listener {
     AudioProcessorParameter* watched = nullptr;   // restore notifies this one...
     AudioProcessorParameter* injected = nullptr;  // ...while another thread changes this one
+    AudioProcessorParameter* manual = nullptr;
     std::atomic<bool> armed{false};
     void parameterGestureChanged(int, bool) override {}
     void parameterValueChanged(int, float) override {
         if (!armed.exchange(false)) return;
         // The restore is mid-flight on this thread. JUCE holds the watched
         // parameter's lock here, so the other thread must touch a different one.
-        std::thread([this] { injected->setValueNotifyingHost(1.0f); }).join();
+        std::thread([this] {
+            injected->setValueNotifyingHost(1.0f);
+            if (manual != nullptr) manual->setValueNotifyingHost(5.0f / 11);
+        }).join();
     }
 };
 
 // a navigation change from a non-message thread (the audio thread under host automation)
-// plays at once, writes no parameters, and reaches the interval parameters and their listeners later.
+// plays at once, changes the step values silently, and reaches their listeners later.
 struct StepWrites : AudioProcessorParameter::Listener {
     std::atomic<int> count{0};
     void parameterGestureChanged(int, bool) override {}
@@ -865,6 +872,19 @@ void testConcurrentRestore() {
     expectPitch("concurrent index change is not lost", process(p, {on(1, 50), off(7, 50)}) == expected, true);
     expectPitch("concurrent change differs from the manual steps", expected != Events{on(1, 51), off(7, 51)}, true);
     p.releaseResources();
+
+    // Both edits land after the restored index and steps, before replaceState returns.
+    MidiScaleRemapper edited;
+    injector.watched = edited.getParameters()[3];
+    injector.injected = edited.getParameters()[2];
+    injector.manual = edited.getParameters()[6];
+    injector.watched->addListener(&injector);
+    injector.armed = true;
+    edited.setStateInformation(state.getData(), static_cast<int>(state.getSize()));
+    injector.watched->removeListener(&injector);
+    edited.syncScale();
+    expectPitch("manual step following queued navigation survives restore",
+                static_cast<AudioParameterInt*>(injector.manual)->get(), 6);
 
     // Two threads hammer navigation while a third restores. Only meaningful under
     // TSan, but must always finish and keep the processor usable.
@@ -4392,6 +4412,231 @@ void testPr10HeadlessRegressions() {
     }
 }
 
+// Re-review of PR #10 (R01-R03, R07): restore before a sync tick, lock order, a tick that races a
+// manual edit, and a navigation command recognised under the old rules.
+void testPr10Rereview() {
+    auto pitchOf = [](MidiScaleRemapper& p) {
+        const auto out = process(p, {on(1, 50), off(5, 50)});
+        return out.empty() ? -1 : out[0].message.getNoteNumber();
+    };
+    auto setModeOffThread = [](MidiScaleRemapper& p, float value) {
+        std::thread([&] { p.getParameters()[3]->setValue(value); p.getParameters()[3]->sendValueChangedMessageToListeners(value); }).join();
+    };
+    auto interval0 = [](MidiScaleRemapper& p) { return static_cast<AudioParameterInt*>(p.getParameters()[6])->get(); };
+
+    // R01: loading a saved Major while a Locrian selection waits for its tick must play Major, and
+    // again after the tick, in the same instance and in a fresh one.
+    for (const bool tickBefore : {false, true}) {
+        MidiScaleRemapper p;
+        p.prepareToPlay(48000, 64);
+        MemoryBlock major;
+        p.getStateInformation(major);
+        setModeOffThread(p, 0.0f);
+        if (tickBefore) p.syncScale();
+        expectPitch("R01 Locrian before restore", pitchOf(p), 49);
+        p.setStateInformation(major.getData(), static_cast<int>(major.getSize()));
+        expectPitch(tickBefore ? "R01 restore after tick plays Major" : "R01 restore before tick plays Major", pitchOf(p), 50);
+        p.syncScale();
+        expectPitch("R01 Major survives the next tick", pitchOf(p), 50);
+        expectPitch("R01 interval0 is the saved one", interval0(p), 2);
+        MemoryBlock again;
+        p.getStateInformation(again);
+        MidiScaleRemapper q;
+        q.setStateInformation(again.getData(), static_cast<int>(again.getSize()));
+        q.prepareToPlay(48000, 64);
+        expectPitch("R01 saving after restore plays Major elsewhere", pitchOf(q), 50);
+        p.releaseResources();
+        q.releaseResources();
+    }
+
+    // The body runs on this thread (the message thread inside a GUI scope). A watchdog fails the run
+    // instead of hanging the suite when it never finishes.
+    auto finishesWithin = [](const char* name, const std::function<void()>& body) {
+        auto done = std::make_shared<std::atomic<bool>>(false);
+        std::thread([done, name] {
+            for (int i = 0; i < 100 && !*done; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            if (*done) return;
+            std::printf("FAIL  %s (did not finish in 10 s)\nPASS=%d FAIL=%d\n", name, passes, failures + 1);
+            std::fflush(stdout);
+            std::_Exit(1);
+        }).detach();
+        body();
+        *done = true;
+        expectPitch(name, true, true);
+    };
+
+    // R02: a UI-thread parameter change that is inside its listener callback must not wait for the
+    // lock a concurrent restore holds while it notifies the same parameter.
+    {
+    ScopedJuceInitialiser_GUI gui;  // This thread becomes the message thread: the UI change below runs on it.
+    finishesWithin("R02 restore and a UI mode change do not deadlock", [&] {
+        MidiScaleRemapper donor;
+        donor.getParameters()[3]->setValueNotifyingHost(0.45f);
+        MemoryBlock saved;
+        donor.getStateInformation(saved);
+        MidiScaleRemapper p;
+        std::atomic<bool> entered{false}, resume{false};
+        scale_remapper::ScaleState::afterDeriveHook = [&] {
+            if (entered.exchange(true)) return;
+            while (!resume) std::this_thread::yield();
+        };
+        auto* mode = p.getParameters()[3];
+        std::thread loader([&] {
+            while (!entered) std::this_thread::yield();
+            p.setStateInformation(saved.getData(), static_cast<int>(saved.getSize()));
+        });
+        std::thread release([&] {
+            while (!entered || mode->getValue() < 0.4f) std::this_thread::yield();
+            resume = true;
+        });
+        mode->setValueNotifyingHost(0.0f);
+        loader.join();
+        release.join();
+        scale_remapper::ScaleState::afterDeriveHook = nullptr;
+    });
+    }
+
+    // R03: a manual interval edit that lands while a tick is about to announce the previous
+    // derived step wins, in this instance and in a saved copy.
+    {
+        MidiScaleRemapper p;
+        p.prepareToPlay(48000, 64);
+        setModeOffThread(p, 0.0f);  // Locrian: interval0 = 1 waits for its announcement
+        expectPitch("R03 Locrian pending", pitchOf(p), 49);
+        std::atomic<bool> edited{false};
+        scale_remapper::ScaleState::beforeAnnounceHook = [&](size_t slot) {
+            if (slot != 0 || edited.exchange(true)) return;
+            std::thread([&] { p.getParameters()[6]->setValueNotifyingHost(1.0f / 11.0f); }).join();
+        };
+        p.syncScale();
+        scale_remapper::ScaleState::beforeAnnounceHook = nullptr;
+        p.syncScale();
+        expectPitch("R03 the edit ran inside the tick", edited.load(), true);
+        expectPitch("R03 the later manual edit wins", pitchOf(p), 50);
+        expectPitch("R03 interval0 stays 2", interval0(p), 2);
+        MemoryBlock saved;
+        p.getStateInformation(saved);
+        MidiScaleRemapper q;
+        q.setStateInformation(saved.getData(), static_cast<int>(saved.getSize()));
+        q.prepareToPlay(48000, 64);
+        expectPitch("R03 the saved copy agrees", pitchOf(q), 50);
+        p.releaseResources();
+        q.releaseResources();
+    }
+
+    // Save and restore may run after the scale listener, before APVTS has seen Mode.
+    for (bool loading : {false, true}) {
+        MidiScaleRemapper p, q;
+        p.prepareToPlay(48000, 64);
+        q.prepareToPlay(48000, 64);
+        MemoryBlock major, during;
+        p.getStateInformation(major);
+        finishesWithin("state transfer inside Mode listener completes", [&] {
+            scale_remapper::ScaleState::afterDeriveHook = [&] {
+                std::thread([&] {
+                    if (loading) p.setStateInformation(major.getData(), static_cast<int>(major.getSize()));
+                    else p.getStateInformation(during);
+                }).join();
+            };
+            p.getParameters()[3]->setValueNotifyingHost(0.0f);
+            scale_remapper::ScaleState::afterDeriveHook = nullptr;
+        });
+        p.syncScale();
+        if (loading) p.getStateInformation(during);
+        q.setStateInformation(during.getData(), static_cast<int>(during.getSize()));
+        for (auto* instance : {&p, &q}) {
+            expectPitch("Mode and intervals transfer together",
+                        approximatelyEqual(instance->getParameters()[3]->getValue(), loading ? 0.17f : 0.0f), true);
+            expectPitch("state transfer plays the selected scale", pitchOf(*instance), loading ? 50 : 49);
+        }
+        p.releaseResources();
+        q.releaseResources();
+    }
+
+    {
+        MidiScaleRemapper p;
+        std::atomic<bool> stop{false};
+        std::thread writer([&] {
+            while (!stop) {
+                p.getParameters()[3]->setValueNotifyingHost(0.0f);
+                p.getParameters()[3]->setValueNotifyingHost(0.17f);
+            }
+        });
+        int mixed = 0;
+        for (int i = 0; i < 500; ++i) {
+            MemoryBlock data;
+            p.getStateInformation(data);
+            const auto xml = AudioProcessor::getXmlFromBinary(data.getData(), static_cast<int>(data.getSize()));
+            const auto tree = ValueTree::fromXml(*xml);
+            const float mode = tree.getChildWithProperty("id", "mode")["value"];
+            const int first = tree.getChildWithProperty("id", "interval0")["value"];
+            if (first != (mode < 0.1f ? 1 : 2)) ++mixed;
+        }
+        stop = true;
+        writer.join();
+        expectPitch("concurrent automation and save never mix two selections", mixed, 0);
+    }
+
+    // An edit after reading the value to announce must not suppress the NEXT selection.
+    {
+        MidiScaleRemapper p, q;
+        p.prepareToPlay(48000, 64);
+        q.prepareToPlay(48000, 64);
+        setModeOffThread(p, 0.0f);
+        bool edited = false;
+        scale_remapper::ScaleState::afterReadHook = [&](size_t slot) {
+            if (slot != 0 || edited) return;
+            edited = true;
+            std::thread([&] { p.getParameters()[6]->setValueNotifyingHost(2.0f / 11.0f); }).join();
+        };
+        p.syncScale();
+        scale_remapper::ScaleState::afterReadHook = nullptr;
+        auto checkRoundTrip = [&](int pitch) {
+            MemoryBlock data;
+            p.getStateInformation(data);
+            q.setStateInformation(data.getData(), static_cast<int>(data.getSize()));
+            expectPitch("interval edit and subsequent navigation sound correctly", pitchOf(p), pitch);
+            expectPitch("interval edit and subsequent navigation survive save", pitchOf(q), pitch);
+        };
+        checkRoundTrip(51);
+        setModeOffThread(p, 0.01f);
+        checkRoundTrip(49);
+        p.syncScale();
+        p.syncScale();
+        checkRoundTrip(49);
+        expectPitch("APVTS received the next selection", p.scaleIntervalCacheForTest(), 1);
+        p.releaseResources();
+        q.releaseResources();
+    }
+
+    // R07: a command recognised under the old rules is stale once the rules change, however late it is queued.
+    {
+        scale_remapper::PresetNavigation navigation;
+        navigation.set({true, 0, "C#", "D#"});
+        const auto detected = navigation.detect(1, 63);
+        expectPitch("R07 Next detected", detected.direction, 1);
+        navigation.set({true, 2, "C#", "D#"});
+        navigation.push(detected);
+        expectPitch("R07 stale detection is dropped", navigation.pop().has_value(), false);
+        const auto fresh = navigation.detect(2, 63);
+        navigation.push(fresh);
+        const auto popped = navigation.pop();
+        expectPitch("R07 fresh detection is kept", popped.has_value() && *popped == 1, true);
+    }
+
+    // The 12 -> 5 tone path: the custom tail is overwritten by the 12-tone scale, with or without a tick between.
+    for (const bool tick : {false, true}) {
+        MidiScaleRemapper p;
+        auto step6 = [&] { return static_cast<AudioParameterInt*>(p.getParameters()[12])->get(); };
+        p.getParameters()[12]->setValueNotifyingHost(3.0f / 11);
+        std::thread([&] { p.getParameters()[1]->setValue(1.0f); p.getParameters()[1]->sendValueChangedMessageToListeners(1.0f); }).join();
+        if (tick) p.syncScale();
+        std::thread([&] { p.getParameters()[1]->setValue(4.0f / 11); p.getParameters()[1]->sendValueChangedMessageToListeners(4.0f / 11); }).join();
+        p.syncScale();
+        expectPitch(tick ? "tail after 12 then 5 tones, ticked" : "tail after 12 then 5 tones, unticked", step6(), 1);
+    }
+}
+
 void testPr10EditorRegressions() {
     auto findById = [](Component& root, const String& id) -> Component* {
         if (root.getComponentID() == id) return &root;
@@ -4479,6 +4724,34 @@ void testPr10EditorRegressions() {
         auto* viewXml = xml ? xml->getChildByName("EditorView") : nullptr;
         expectPitch("resize after restore preserves restored exploring=1",
                     viewXml != nullptr && viewXml->getIntAttribute("exploring", 0) == 1, true);
+    }
+
+    // R08: a layout pass between a restore and the next timer tick must not write the stale view back.
+    {
+        scale_remapper::ProfileFile::useFreshTestProfile();
+        MidiScaleRemapper p;
+        std::unique_ptr<AudioProcessorEditor> base(p.createEditor());
+        auto* editor = dynamic_cast<CustomEditor*>(base.get());
+        editor->setVisible(true);
+        pressEditorButton(*editor, "Explore");
+        editor->setSize(800, 800);
+        editor->timerCallback();
+        MemoryBlock exploreState;
+        p.getStateInformation(exploreState);
+        pressEditorButton(*editor, "Play");
+        editor->setSize(550, 750);
+        editor->timerCallback();
+
+        p.setStateInformation(exploreState.getData(), static_cast<int>(exploreState.getSize()));
+        editor->setSize(560, 750);  // Before the tick that applies the restored view.
+        editor->timerCallback();
+        MemoryBlock after;
+        p.getStateInformation(after);
+        auto xml = AudioProcessor::getXmlFromBinary(after.getData(), static_cast<int>(after.getSize()));
+        auto* view = xml ? xml->getChildByName("EditorView") : nullptr;
+        expectPitch("R08 restored Explore view survives an early resize",
+                    view != nullptr && view->getIntAttribute("exploring", 0) == 1 && view->getIntAttribute("width", 0) == 800, true);
+        expectPitch("R08 editor shows the restored view", editor->getWidth() == 800 && editor->getHeight() == 800, true);
     }
 
     // #07: Host receives nonParameterStateChanged notifications for user edits, not open/restore.
@@ -4647,6 +4920,7 @@ int main(int argc, char** argv) {
     testPreviewMidi();
     testHostStop();
     testPr10HeadlessRegressions();
+    testPr10Rereview();
     std::printf("PASS=%d FAIL=%d\n", passes, failures);
     return failures == 0 ? 0 : 1;
 }

@@ -10,8 +10,12 @@ lv2_dir="$HOME/.lv2"
 
 if [ "${1:-}" = "--uninstall" ]; then
     rm -f "$bin_dir/ScaleRemapper"
-    rm -rf "$vst3_dir/ScaleRemapper.vst3" "$lv2_dir/ScaleRemapper.lv2" "$data_dir"
-    echo "Removed ScaleRemapper from $bin_dir, $vst3_dir, $lv2_dir, and $data_dir."
+    rm -rf "$vst3_dir/ScaleRemapper.vst3" "$lv2_dir/ScaleRemapper.lv2"
+    # The data directory also holds the user's presets (and a profile may share it): remove only
+    # the documents this installer put there, and the directory itself only when nothing is left.
+    rm -f "$data_dir/LICENSE.md" "$data_dir/THIRD_PARTY_NOTICES.txt"
+    rmdir "$data_dir" 2>/dev/null || true
+    echo "Removed ScaleRemapper from $bin_dir, $vst3_dir, and $lv2_dir. Presets in $data_dir are kept."
     exit 0
 fi
 
@@ -28,56 +32,66 @@ if [ ! -d "$here/ScaleRemapper.lv2" ]; then
     echo "missing LV2 bundle: $here/ScaleRemapper.lv2" >&2
     exit 1
 fi
+for document in LICENSE.md THIRD_PARTY_NOTICES.txt; do
+    if [ ! -f "$here/$document" ]; then
+        echo "missing $document: $here/$document" >&2
+        exit 1
+    fi
+done
 
 mkdir -p "$bin_dir" "$vst3_dir" "$lv2_dir" "$data_dir"
 
-pid="$$"
-stage_bin="$bin_dir/.ScaleRemapper.new.$pid"
-stage_vst3="$vst3_dir/.ScaleRemapper.vst3.new.$pid"
-stage_lv2="$lv2_dir/.ScaleRemapper.lv2.new.$pid"
-bak_bin="$bin_dir/.ScaleRemapper.bak.$pid"
-bak_vst3="$vst3_dir/.ScaleRemapper.vst3.bak.$pid"
-bak_lv2="$lv2_dir/.ScaleRemapper.lv2.bak.$pid"
-
+# Each target gets a private staging area on its own filesystem. Keep the
+# previous entry there until all five renames have succeeded.
+targets=("$bin_dir/ScaleRemapper" "$vst3_dir/ScaleRemapper.vst3" "$lv2_dir/ScaleRemapper.lv2"
+         "$data_dir/LICENSE.md" "$data_dir/THIRD_PARTY_NOTICES.txt")
+work=()
+attempted=0
 committed=0
 cleanup() {
-    rm -rf "$stage_bin" "$stage_vst3" "$stage_lv2"
-    if [ "$committed" -eq 0 ]; then
-        if [ -e "$bak_bin" ]; then
-            rm -f "$bin_dir/ScaleRemapper"
-            mv "$bak_bin" "$bin_dir/ScaleRemapper"
+    local i dir target
+    for ((i=${#work[@]}-1; i>=0; --i)); do
+        dir=${work[i]}
+        target=${targets[i]}
+        if [ "$committed" = 0 ]; then
+            # Only remove a new entry that was actually moved into place.
+            if ((i < attempted)) && [ ! -e "$dir/new" ]; then
+                rm -rf "$target" || { echo "Rollback failed; check $dir" >&2; continue; }
+            fi
+            if [ -e "$dir/old" ] || [ -L "$dir/old" ]; then
+                mv "$dir/old" "$target" || { echo "Backup kept in $dir" >&2; continue; }
+            fi
         fi
-        if [ -e "$bak_vst3" ]; then
-            rm -rf "$vst3_dir/ScaleRemapper.vst3"
-            mv "$bak_vst3" "$vst3_dir/ScaleRemapper.vst3"
-        fi
-        if [ -e "$bak_lv2" ]; then
-            rm -rf "$lv2_dir/ScaleRemapper.lv2"
-            mv "$bak_lv2" "$lv2_dir/ScaleRemapper.lv2"
-        fi
-    else
-        rm -rf "$bak_bin" "$bak_vst3" "$bak_lv2"
-    fi
+        rm -rf "$dir" || echo "Could not clean up $dir" >&2
+    done
 }
 trap cleanup EXIT
 
-# Stage all new files alongside their destinations first.
-install -m 755 "$here/ScaleRemapper" "$stage_bin"
-cp -R "$here/ScaleRemapper.vst3" "$stage_vst3"
-cp -R "$here/ScaleRemapper.lv2" "$stage_lv2"
+for target in "${targets[@]}"; do
+    if [ -d "$target" ] && [ ! -d "$here/${target##*/}" ]; then
+        echo "Refusing to replace a directory with a file: $target" >&2
+        exit 1
+    fi
+    dir=$(mktemp -d "${target%/*}/.ScaleRemapper.XXXXXXXX")
+    work+=("$dir")
+    name=${target##*/}
+    case "$name" in
+        ScaleRemapper) install -m 755 "$here/$name" "$dir/new" ;;
+        *.vst3|*.lv2) cp -R "$here/$name" "$dir/new" ;;
+        *) cp "$here/$name" "$dir/new" ;;
+    esac
+done
 
-# Back up any previous installation, then swap staged files into place.
-[ -e "$bin_dir/ScaleRemapper" ] && mv "$bin_dir/ScaleRemapper" "$bak_bin"
-[ -e "$vst3_dir/ScaleRemapper.vst3" ] && mv "$vst3_dir/ScaleRemapper.vst3" "$bak_vst3"
-[ -e "$lv2_dir/ScaleRemapper.lv2" ] && mv "$lv2_dir/ScaleRemapper.lv2" "$bak_lv2"
-
-mv "$stage_bin" "$bin_dir/ScaleRemapper"
-mv "$stage_vst3" "$vst3_dir/ScaleRemapper.vst3"
-mv "$stage_lv2" "$lv2_dir/ScaleRemapper.lv2"
+for i in "${!targets[@]}"; do
+    target=${targets[i]}
+    dir=${work[i]}
+    if [ -e "$target" ] || [ -L "$target" ]; then
+        mv "$target" "$dir/old"
+    fi
+    attempted=$((i+1))
+    mv "$dir/new" "$target"
+done
 committed=1
-
-[ -f "$here/LICENSE.md" ] && cp "$here/LICENSE.md" "$data_dir/LICENSE.md"
-[ -f "$here/THIRD_PARTY_NOTICES.txt" ] && cp "$here/THIRD_PARTY_NOTICES.txt" "$data_dir/THIRD_PARTY_NOTICES.txt"
 
 echo "Installed:"
 echo "  Standalone: $bin_dir/ScaleRemapper"

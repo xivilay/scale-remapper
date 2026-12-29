@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstring>
+
 #include "editor/AppearanceView.h"
 #include "editor/CompactView.h"
 #include "editor/ExploreView.h"
@@ -34,6 +36,16 @@ class EditorViewState {
     // Returns true when the sanitised values actually changed.
     bool set(Values next) {
         const juce::ScopedLock lock(mutex);
+        next = sanitised(next);
+        if (values == next) return false;
+        values = next;
+        return true;
+    }
+    // The editor's own write. Refused while a restored view is waiting for it to be applied, so a
+    // layout pass made before the next timer tick cannot overwrite the restored view with its stale one.
+    bool setIfCurrent(Values next, uint64_t appliedVersion) {
+        const juce::ScopedLock lock(mutex);
+        if (externalRevision != appliedVersion) return false;
         next = sanitised(next);
         if (values == next) return false;
         values = next;
@@ -283,6 +295,7 @@ class CustomEditor final : public juce::AudioProcessorEditor, private juce::Time
     }
     ~CustomEditor() override {
         stopTimer();
+        discardStagedExport();
         remapped.stopPreview();
     }
 
@@ -560,6 +573,8 @@ class CustomEditor final : public juce::AudioProcessorEditor, private juce::Time
 
     void importPresetURL(const juce::URL& url) {
         if (url.isEmpty()) return;
+       #if !JUCE_IOS
+        // On iOS the URL carries the security-scoped access: always read through it.
         if (url.isLocalFile()) {
             const auto local = url.getLocalFile();
             if (local.existsAsFile()) {
@@ -567,6 +582,7 @@ class CustomEditor final : public juce::AudioProcessorEditor, private juce::Time
                 return;
             }
         }
+       #endif
         auto stream = url.createInputStream(juce::URL::InputStreamOptions(juce::URL::ParameterHandling::inAddress));
         if (stream == nullptr) {
             presetActions.display("Cannot read preset document");
@@ -577,6 +593,11 @@ class CustomEditor final : public juce::AudioProcessorEditor, private juce::Time
         stream->readIntoMemoryBlock(bytes, static_cast<ssize_t>(maxBytes + 1));
         if (bytes.getSize() == 0 || bytes.getSize() > maxBytes) {
             presetActions.display("Cannot read preset document or file exceeds size limit");
+            return;
+        }
+        if (std::memchr(bytes.getData(), 0, bytes.getSize()) != nullptr ||
+            !juce::CharPointer_UTF8::isValidString(static_cast<const char*>(bytes.getData()), static_cast<int>(bytes.getSize()))) {
+            presetActions.display("Incomplete or invalid UTF-8 preset file");
             return;
         }
         const auto content = juce::String::fromUTF8(static_cast<const char*>(bytes.getData()), static_cast<int>(bytes.getSize()));
@@ -600,13 +621,15 @@ class CustomEditor final : public juce::AudioProcessorEditor, private juce::Time
         juce::File initialFile;
        #if JUCE_IOS
         if (exporting) {
-            if (stagedExportFile != juce::File{}) stagedExportFile.deleteFile();
-            stagedExportFile = juce::File::getSpecialLocation(juce::File::tempDirectory)
-                                   .getChildFile("ScaleRemapper-presets.json");
-            const auto staged = presetStore.exportTo(stagedExportFile);
+            discardStagedExport();
+            // A directory of its own per export: two windows exporting at once cannot share or delete each other's file.
+            const auto folder = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                                    .getChildFile("ScaleRemapper-export-" + juce::Uuid().toDashedString());
+            stagedExportFile = folder.getChildFile("ScaleRemapper-presets.json");
+            const auto staged = folder.createDirectory().wasOk() ? presetStore.exportTo(stagedExportFile)
+                                                                   : juce::Result::fail("Cannot stage the export");
             if (staged.failed()) {
-                stagedExportFile.deleteFile();
-                stagedExportFile = juce::File{};
+                discardStagedExport();
                 presetActions.display(staged.getErrorMessage());
                 return;
             }
@@ -615,9 +638,9 @@ class CustomEditor final : public juce::AudioProcessorEditor, private juce::Time
        #endif
         fileDialogActive = true;
        #if defined(SR_TEST_BUILD)
-        constexpr bool useNativeDialog = false; // Exercise teardown without creating a native OS dialog in CTest.
+        const bool useNativeDialog = false; // Exercise teardown without creating a native OS dialog in CTest.
        #else
-        constexpr bool useNativeDialog = true;
+        const bool useNativeDialog = true;
        #endif
         fileChooser = std::make_unique<juce::FileChooser>(exporting ? "Export presets" : "Import presets",
             initialFile, exporting ? "*.json" : "*.json;*.txt", useNativeDialog, false, this);
@@ -625,14 +648,12 @@ class CustomEditor final : public juce::AudioProcessorEditor, private juce::Time
         const int flags = Browser::canSelectFiles |
                           (exporting ? (Browser::saveMode | Browser::warnAboutOverwriting) : Browser::openMode);
         fileChooser->launchAsync(flags,
-            [safe = juce::Component::SafePointer<CustomEditor>(this), exporting](const juce::FileChooser& chooser) {
+            [safe = juce::Component::SafePointer<CustomEditor>(this), exporting, useNativeDialog](const juce::FileChooser& chooser) {
+                (void) useNativeDialog;  // Only the desktop branch reads it.
                 if (safe == nullptr) return;
                 safe->fileDialogActive = false;
                #if JUCE_IOS
-                if (safe->stagedExportFile != juce::File{}) {
-                    safe->stagedExportFile.deleteFile();
-                    safe->stagedExportFile = juce::File{};
-                }
+                safe->discardStagedExport();
                 if (exporting) {
                     if (safe->presetActions.isVisible() && !chooser.getURLResult().isEmpty())
                         safe->presetActions.display("Library exported");
@@ -664,15 +685,18 @@ class CustomEditor final : public juce::AudioProcessorEditor, private juce::Time
         } else importPresetFile(file);
     }
 
+    void discardStagedExport() {
+        if (stagedExportFile == juce::File{}) return;
+        stagedExportFile.getParentDirectory().deleteRecursively();
+        stagedExportFile = juce::File{};
+    }
+
     void closePresetActions() {
         presetActions.disarmOverwrite();
         presetActions.setVisible(false);
         fileChooser.reset();
         fileDialogActive = false;
-        if (stagedExportFile != juce::File{}) {
-            stagedExportFile.deleteFile();
-            stagedExportFile = juce::File{};
-        }
+        discardStagedExport();
         if (auto* manage = filters.findChildWithID("ManagePresets"); manage != nullptr && manage->isShowing())
             manage->grabKeyboardFocus();
     }
@@ -720,7 +744,7 @@ class CustomEditor final : public juce::AudioProcessorEditor, private juce::Time
         now.fullHeight = fullSize.y;
         now.exploring = exploring;
         now.mappedFirst = compact.mappedFirst;
-        if (!savedView.set(now)) return;
+        if (!savedView.setIfCurrent(now, appliedViewVersion)) return;
         if (immediateNotify) {
             pendingHostNotify = false;
             notifyNonParameterStateChanged();

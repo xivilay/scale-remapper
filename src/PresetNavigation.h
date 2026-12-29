@@ -181,8 +181,10 @@ class PresetNavigation {
             settings = next;
             // Commands queued under previous bindings/channel/enabled state must not apply later.
             // Only the message thread reads the FIFO; invalidate by generation instead of popping here.
-            invalidate();
+            // After publishing: the audio thread reads the generation before the roles, so a command
+            // recognised under the old rules always carries a generation that is dropped now.
             publish(settings);
+            invalidate();
         }
         if (toggled && onEnabledChanged) onEnabledChanged(next.enabled);
         return true;
@@ -197,10 +199,10 @@ class PresetNavigation {
         bool toggled = false;
         {
             const juce::ScopedLock lock(mutex);
-            invalidate();
             toggled = settings.enabled != next.enabled;
             settings = next;
             publish(settings);
+            invalidate();
         }
         if (toggled && onEnabledChanged) onEnabledChanged(next.enabled);
     }
@@ -208,23 +210,31 @@ class PresetNavigation {
     // Any thread. Marks every command currently in the FIFO as stale so the message-thread consumer drops it.
     void invalidate() noexcept { generation.fetch_add(1, std::memory_order_acq_rel); }
 
-    // Audio thread. -1 = Previous, +1 = Next, 0 = an ordinary key.
-    int command(int channel, int key) const noexcept {
-        if (!active.load() || !juce::isPositiveAndBelow(key, 128)) return 0;
+    // What the audio thread recognised, stamped with the generation read before the rules were.
+    struct Detected {
+        int direction = 0;  // -1 = Previous, +1 = Next, 0 = an ordinary key.
+        uint64_t generation = 0;
+    };
+
+    // Audio thread. The generation is read first: rules published after it make the stamp stale.
+    Detected detect(int channel, int key) const noexcept {
+        const auto gen = generation.load(std::memory_order_acquire);
+        if (!active.load() || !juce::isPositiveAndBelow(key, 128)) return {0, gen};
         const int wanted = controlChannel.load();
-        if (wanted != 0 && wanted != channel) return 0;
+        if (wanted != 0 && wanted != channel) return {0, gen};
         const auto role = roles[static_cast<size_t>(key)].load();
-        return role == previousRole ? -1 : role == nextRole ? 1 : 0;
+        return {role == previousRole ? -1 : role == nextRole ? 1 : 0, gen};
     }
+    int command(int channel, int key) const noexcept { return detect(channel, key).direction; }
     bool enabled() const noexcept { return active.load(); }
 
     // Audio thread only (single producer). A full queue drops the newest command.
-    void push(int direction) noexcept {
-        const auto gen = generation.load(std::memory_order_acquire);
+    void push(const Detected& detected) noexcept {
         const auto slot = queue.write(1);
         if (slot.blockSize1 == 1)
-            commands[static_cast<size_t>(slot.startIndex1)] = {gen, static_cast<int8_t>(direction)};
+            commands[static_cast<size_t>(slot.startIndex1)] = {detected.generation, static_cast<int8_t>(detected.direction)};
     }
+    void push(int direction) noexcept { push(Detected{direction, generation.load(std::memory_order_acquire)}); }
 
     // Message thread only (single consumer). Drops commands from invalidated generations.
     std::optional<int> pop() {

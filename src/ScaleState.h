@@ -2,7 +2,10 @@
 
 #include <array>
 #include <atomic>
+#include <functional>
 #include <mutex>
+#include <thread>
+#include <utility>
 
 #include "ScaleCatalogue.h"
 
@@ -10,11 +13,10 @@ namespace scale_remapper {
 // Navigation is a command, not a permanent link. The interval parameters remain
 // the playable, editable and serialisable scale, even for an unknown preset.
 //
-// A navigation change may arrive on the audio thread (host automation). There it only
-// records the derived steps in `pending` (atomics, no allocation, no locks, no parameter
-// writes) and effectiveSteps() already plays them. syncSteps() later copies them into the
-// interval parameters from the message thread, outside the VST3 wrapper's
-// parameter-changed callback, so the controller and the host see the new values.
+// The sounding scale is a single packed word. A save also needs the exact host index and mode;
+// read those from the same publication, not from APVTS (whose listener may not have run yet).
+// Derived parameters change silently for the host wrapper's equality check. Only the message
+// thread announces them to listeners, outside the host's automation callback when necessary.
 class ScaleState final : private juce::AudioProcessorParameter::Listener {
    public:
     explicit ScaleState(juce::AudioProcessorValueTreeState& parameters)
@@ -22,14 +24,14 @@ class ScaleState final : private juce::AudioProcessorParameter::Listener {
           tonics(*static_cast<juce::AudioParameterInt*>(state.getParameter("tonics"))),
           index(*static_cast<juce::AudioParameterFloat*>(state.getParameter("index"))),
           mode(*static_cast<juce::AudioParameterFloat*>(state.getParameter("mode"))) {
-        for (size_t i = 0; i < steps.size(); ++i)
-            steps[i] = static_cast<juce::AudioParameterInt*>(state.getParameter("interval" + juce::String(i)));
         for (size_t i = 0; i < steps.size(); ++i) {
-            stepPrevious[i] = steps[i]->get();
-            lastNotified[i] = steps[i]->get();
+            const auto id = "interval" + juce::String(i);
+            steps[i] = static_cast<juce::AudioParameterInt*>(state.getParameter(id));
+            cachedSteps[i] = state.getRawParameterValue(id);
             steps[i]->addListener(this);
         }
         for (auto& control : navigation) control.parameter.addListener(this);
+        publish(tonics.get(), index.get(), mode.get());
     }
 
     ~ScaleState() override {
@@ -37,13 +39,7 @@ class ScaleState final : private juce::AudioProcessorParameter::Listener {
         for (auto* step : steps) step->removeListener(this);
     }
 
-    int size() const { return tonics.get(); }
-    // The step that sounds: a navigation selection not yet written to the parameter wins.
-    int interval(int i) const {
-        const auto slot = static_cast<size_t>(i);
-        const int derived = unpack(pendingPacked.load(std::memory_order_acquire), slot);
-        return derived != 0 ? derived : steps[slot]->get();
-    }
+    int interval(int i) const { return unpack(sounding.load(), static_cast<size_t>(i)); }
 
     struct Pattern {
         std::array<int, 12> steps{};
@@ -53,14 +49,13 @@ class ScaleState final : private juce::AudioProcessorParameter::Listener {
     // Both the keyboard and the MIDI map use the steps that actually sound.
     // A manual edit can close the octave before the requested number of tones.
     Pattern effectiveSteps() const {
-        const uint64_t packed = pendingPacked.load(std::memory_order_acquire);
+        const uint64_t packed = sounding.load();
         Pattern result;
         int remaining = 12;
-        const int tones = size();
+        const int tones = unpack(packed, steps.size());
         for (int i = 0; i < tones - 1; ++i) {
             const auto slot = static_cast<size_t>(i);
-            const int derived = unpack(packed, slot);
-            const int step = derived != 0 ? derived : steps[slot]->get();
+            const int step = unpack(packed, slot);
             if (step >= remaining) break;
             result.steps[result.count++] = step;
             remaining -= step;
@@ -81,64 +76,71 @@ class ScaleState final : private juce::AudioProcessorParameter::Listener {
 
     // An explicit editor selection may target the existing navigation values
     // after manual steps. Host repetitions still leave those steps alone.
-    // Message thread, outside any parameter callback: derives and writes right away.
     void applySelection() {
-        derive();
-        writePending(false);
+        requestSelection();
+        announceChanges(false);
     }
 
-    // Message thread. Writes derived steps left by the audio thread to the interval parameters and
-    // repeats notifications that the VST3 wrapper may have swallowed. Never overwrite the unused tail.
     void syncSteps() {
-        writePending(false);
-        renotify();
+        announceChanges(false);
+        const std::lock_guard<std::recursive_mutex> guard(syncLock);
+        const auto mask = std::exchange(renotifyMask, 0u);
+        for (size_t i = 0; i < steps.size(); ++i)
+            if ((mask & (1u << i)) != 0) announce(i);
     }
 
-    // Any thread (never the audio thread). Captures a consistent snapshot of APVTS and any
-    // pending derived steps, serialized against syncSteps() and restore().
+    // Non-audio thread only. APVTS still supplies the other parameters and the original XML layout.
     juce::ValueTree copyState() const {
         const std::lock_guard<std::recursive_mutex> guard(syncLock);
         auto snapshot = state.copyState();
-        applyPendingToSnapshot(snapshot);
+        const auto scale = readPublished();
+        auto set = [&](const juce::String& id, float value) {
+            auto node = snapshot.getChildWithProperty("id", id);
+            if (node.isValid()) node.setProperty("value", value, nullptr);
+        };
+        set("tonics", static_cast<float>(unpack(scale.pattern, steps.size())));
+        set("index", scale.index);
+        set("mode", scale.mode);
+        for (size_t i = 0; i < steps.size(); ++i)
+            set("interval" + juce::String(i), static_cast<float>(unpack(scale.pattern, i)));
         return snapshot;
     }
 
-    // Any thread. Puts the steps still waiting in `pendingPacked` into a copy of the saved state, so a save
-    // carries a selection the host just made. Touches neither the parameters nor `pendingPacked`.
-    void applyPendingToSnapshot(juce::ValueTree& snapshot) const {
-        const uint64_t packed = pendingPacked.load(std::memory_order_acquire);
-        if (packed == 0) return;
-        for (size_t i = 0; i < steps.size(); ++i) {
-            const int derived = unpack(packed, i);
-            if (derived == 0) continue;
-            const auto id = "interval" + juce::String(static_cast<int>(i));
-            for (auto node : snapshot)
-                if (node.getProperty("id").toString() == id) node.setProperty("value", static_cast<float>(derived), nullptr);
-        }
-    }
-
-    bool hasPendingSteps() const { return pendingPacked.load(std::memory_order_acquire) != 0; }
-
     void restore(const juce::ValueTree& snapshot) {
         const std::lock_guard<std::recursive_mutex> guard(syncLock);
-        // replaceState delivers parameter callbacks in XML order. Remember the
-        // navigation values but never derive steps from them during restore.
-        restoringOnThisThread = this;
-        // The snapshot being restored replaces any selection still waiting to be written.
-        pendingPacked.store(0, std::memory_order_release);
-        restoring = true;
-        state.replaceState(snapshot);
-        for (size_t i = 0; i < steps.size(); ++i) {
-            const int current = steps[i]->get();
-            stepPrevious[i] = current;
-            lastNotified[i] = current;
+        // Own the publisher across replaceState. Other threads queue their changes without waiting.
+        // An ordinary publisher never calls listeners or acquires a lock while it owns this flag.
+        uint64_t idle = 0;
+        while (!updates.compare_exchange_weak(idle, publishing)) {
+            idle = 0;
+            std::this_thread::yield();
         }
-        restoring = false;
-        restoringOnThisThread = nullptr;
-        // Navigation changed by another thread meanwhile was not the restore:
-        // derive the steps from it now instead of dropping the event.
-        if (deferred.exchange(false)) deriveNow();
+        const juce::ScopedValueSetter<const ScaleState*> scope(restoringOnThisThread, this);
+        state.replaceState(snapshot);
+        // replaceState skips values already in its cache. That cache can differ from a silent
+        // step or a navigation callback still in flight. Never wait for that callback's listener
+        // lock to reconcile navigation: its APVTS listener will read the corrected parameter.
+        for (auto& control : navigation) {
+            const auto value = control.parameter.convertTo0to1(control.cached.load());
+            if (!juce::exactlyEqual(control.parameter.getValue(), value))
+                static_cast<juce::AudioProcessorParameter&>(control.parameter).setValue(value);
+            control.previous = control.parameter.getValue();
+        }
+        for (size_t i = 0; i < steps.size(); ++i) {
+            const auto value = cachedSteps[i]->load();
+            if (steps[i]->get() != juce::roundToInt(value))
+                steps[i]->setValueNotifyingHost(steps[i]->convertTo0to1(value));
+        }
+        renotifyMask = 0;
+        finishPublication(true);
     }
+
+   #if defined(SR_TEST_BUILD)
+    // Test hooks: run inside the listener callback right after the steps were derived, and
+    // just before a derived step is announced. They let a test force a thread interleaving.
+    static inline std::function<void()> afterDeriveHook;
+    static inline std::function<void(size_t)> beforeAnnounceHook, afterReadHook;
+   #endif
 
    private:
     static int unpack(uint64_t packed, size_t slot) noexcept {
@@ -149,22 +151,70 @@ class ScaleState final : private juce::AudioProcessorParameter::Listener {
         return (static_cast<uint64_t>(value) & 0xFu) << (slot * 4);
     }
 
-    void clearPendingSlot(size_t slot) noexcept {
-        const uint64_t slotMask = uint64_t(0xFu) << (slot * 4);
-        uint64_t current = pendingPacked.load(std::memory_order_relaxed);
-        while ((current & slotMask) != 0 &&
-               !pendingPacked.compare_exchange_weak(current, current & ~slotMask, std::memory_order_acq_rel)) {}
+    struct Snapshot {
+        uint64_t pattern;
+        float index, mode;
+    };
+
+    // Only the non-RT save retries. The audio map always reads one complete pattern, including
+    // the tone count in nibble 12. All fields are atomic, also during overlapping reads.
+    Snapshot readPublished() const noexcept {
+        for (;;) {
+            const auto before = revision.load();
+            if ((before & 1u) != 0) continue;
+            const Snapshot result{sounding.load(), publishedIndex.load(), publishedMode.load()};
+            if (revision.load() == before) return result;
+        }
     }
 
-    bool clearPendingSlotIfEqual(size_t slot, int expected) noexcept {
-        const uint64_t slotMask = uint64_t(0xFu) << (slot * 4);
-        const uint64_t wanted = pack(slot, expected);
-        uint64_t current = pendingPacked.load(std::memory_order_acquire);
-        while ((current & slotMask) == wanted) {
-            if (pendingPacked.compare_exchange_weak(current, current & ~slotMask, std::memory_order_acq_rel))
-                return true;
+    void publish(int tones, float rawIndex, float rawMode) noexcept {
+        uint64_t pattern = pack(steps.size(), tones);
+        for (size_t i = 0; i < steps.size(); ++i) pattern |= pack(i, steps[i]->get());
+        ++revision;
+        publishedIndex = rawIndex;
+        publishedMode = rawMode;
+        sounding = pattern;
+        ++revision;
+    }
+
+    // The lower 12 nibbles contain queued manual steps (0 = untouched). A selection
+    // supersedes earlier edits in its range, not later edits or the unused tail.
+    static constexpr uint64_t selection = uint64_t{1} << 48, publishing = selection << 1;
+    void requestSelection() noexcept {
+        const auto replaced = (uint64_t{1} << (4 * tonics.get())) - 1;
+        request(selection, replaced);
+    }
+
+    // Exactly one writer drains changes. Competing callbacks hand off without waiting,
+    // including when restore owns the publisher. No listener calls in the drain loop.
+    void request(uint64_t change, uint64_t replaced) noexcept {
+        auto prior = updates.load();
+        while (!updates.compare_exchange_weak(prior, (prior & ~replaced) | change)) {}
+        if (prior == 0) finishPublication();
+    }
+
+    void finishPublication(bool loading = false) noexcept {
+        for (;;) {
+            const auto changes = updates.exchange(publishing);
+            const bool select = (changes & selection) != 0;
+            const bool readControls = select || loading;
+            const int tones = readControls ? tonics.get() : unpack(sounding.load(), steps.size());
+            const float rawIndex = readControls ? index.get() : publishedIndex.load();
+            const float rawMode = readControls ? mode.get() : publishedMode.load();
+            std::array<std::uint8_t, 12> derived{};
+            if (select) derived = catalogue.family(tones, rawIndex).intervals(rawMode);
+            for (size_t i = 0; i < steps.size(); ++i) {
+                const int manual = unpack(changes, i);
+                const int next = manual != 0 ? manual : derived[i];
+                if (next != 0 && steps[i]->get() != next)
+                    static_cast<juce::AudioProcessorParameter*>(steps[i])
+                        ->setValue(steps[i]->convertTo0to1(static_cast<float>(next)));
+            }
+            publish(tones, rawIndex, rawMode);
+            loading = false;
+            uint64_t expected = publishing;
+            if (updates.compare_exchange_strong(expected, 0)) return;
         }
-        return false;
     }
 
     // Normalised value; false when it equals the current one (no gesture, no notification).
@@ -181,72 +231,30 @@ class ScaleState final : private juce::AudioProcessorParameter::Listener {
         return manager != nullptr && manager->isThisTheMessageThread();
     }
 
-    // The message thread has no real-time constraint, so write at once as before. The VST3 wrapper
-    // drops notifications raised inside its own parameter callback (which can run on this thread
-    // too), so the same values are announced again from the timer, outside that scope.
-    void deriveNow() {
-        derive();
-        // Inside an editor gesture the wrapper is not in its callback, so one write is enough.
-        if (onMessageThread()) writePending(gestures.load() <= 0);
-    }
-
-    void writePending(bool markForRenotify) {
+    // APVTS itself acknowledges delivery. A second, independently maintained last-notified
+    // value can go stale while listeners run and suppress a subsequent navigation event.
+    void announceChanges(bool repeat) {
         const std::lock_guard<std::recursive_mutex> guard(syncLock);
         for (size_t i = 0; i < steps.size(); ++i) {
-            for (;;) {
-                const int value = unpack(pendingPacked.load(std::memory_order_acquire), i);
-                if (value == 0) break;
-                const bool changed = lastNotified[i].load(std::memory_order_relaxed) != value;
-                if (changed) {
-                    mirroringOnThisThread = this;
-                    stepPrevious[i] = value;
-                    lastNotified[i] = value;
-                    steps[i]->setValueNotifyingHost(steps[i]->convertTo0to1(static_cast<float>(value)));
-                    mirroringOnThisThread = nullptr;
-                    if (markForRenotify) renotifyMask |= 1u << i;
-                }
-                // A newer selection or a manual edit replaced it meanwhile: keep that one.
-                if (clearPendingSlotIfEqual(i, value) || unpack(pendingPacked.load(std::memory_order_acquire), i) == 0)
-                    break;
-            }
+            if (steps[i]->get() == juce::roundToInt(cachedSteps[i]->load())) continue;
+           #if defined(SR_TEST_BUILD)
+            if (beforeAnnounceHook) beforeAnnounceHook(i);
+           #endif
+            announce(i);
+            if (repeat) renotifyMask |= 1u << i;
         }
     }
 
-    void renotify() {
-        const std::lock_guard<std::recursive_mutex> guard(syncLock);
-        const auto mask = renotifyMask.exchange(0);
-        for (size_t i = 0; i < steps.size(); ++i) {
-            if ((mask & (1u << i)) == 0) continue;
-            mirroringOnThisThread = this;
-            steps[i]->setValueNotifyingHost(steps[i]->getNormalisableRange().convertTo0to1(float(steps[i]->get())));
-            mirroringOnThisThread = nullptr;
-        }
-    }
-
-    // Audio-thread safe: reads atomics and the constant catalogue, writes atomics only.
-    // Updates the parameter's atomic value immediately (without notifying listeners) so
-    // subsequent host overrides compare against the sounding step, not a stale pre-tick value.
-    void derive() {
-        const auto& family = catalogue.family(size(), index.get());
-        const auto intervals = family.intervals(mode.get());
-        uint64_t packed = 0;
-        for (int i = 0; i < family.tones; ++i) {
-            const auto slot = static_cast<size_t>(i);
-            const int next = intervals[slot];
-            packed |= pack(slot, next);
-            if (steps[slot]->get() != next) {
-                stepPrevious[slot] = next;
-                static_cast<juce::AudioProcessorParameter*>(steps[slot])
-                    ->setValue(steps[slot]->convertTo0to1(static_cast<float>(next)));
-            }
-        }
-        // A smaller scale leaves the untouched tail alone; keep any already-modified tail slot
-        // pending so APVTS and host notifications stay in sync with steps[slot].
-        for (size_t slot = static_cast<size_t>(family.tones); slot < steps.size(); ++slot) {
-            const int current = steps[slot]->get();
-            if (current != lastNotified[slot].load(std::memory_order_relaxed)) packed |= pack(slot, current);
-        }
-        pendingPacked.store(packed, std::memory_order_release);
+    void announce(size_t slot) {
+        auto& step = *steps[slot];
+        const int sent = step.get();
+       #if defined(SR_TEST_BUILD)
+        if (afterReadHook) afterReadHook(slot);
+       #endif
+        const juce::ScopedValueSetter<const ScaleState*> scope(mirroringOnThisThread, this);
+        step.sendValueChangedMessageToListeners(step.convertTo0to1(static_cast<float>(sent)));
+        const int now = step.get();
+        if (now != sent) step.sendValueChangedMessageToListeners(step.convertTo0to1(static_cast<float>(now)));
     }
 
     void parameterGestureChanged(int parameterIndex, bool starting) override {
@@ -254,41 +262,31 @@ class ScaleState final : private juce::AudioProcessorParameter::Listener {
             if (control.parameter.getParameterIndex() == parameterIndex) gestures += starting ? 1 : -1;
     }
     void parameterValueChanged(int parameterIndex, float) override {
+        if (restoringOnThisThread == this) return;
         for (size_t i = 0; i < steps.size(); ++i) {
             if (steps[i]->getParameterIndex() != parameterIndex) continue;
-            const int value = steps[i]->get();
-            if (stepPrevious[i].exchange(value) == value) return;
-            // Our own write of a derived step is not a manual edit; a real edit comes later and wins.
-            if (mirroringOnThisThread != this) {
-                clearPendingSlot(i);
-                lastNotified[i] = value;
-            }
+            if (mirroringOnThisThread != this) request(pack(i, steps[i]->get()), pack(i, 0xf));
             return;
         }
         for (auto& control : navigation) {
             if (control.parameter.getParameterIndex() != parameterIndex) continue;
             const float value = control.parameter.getValue();
-            // The audio thread, the message thread and the host's loader may all
-            // report changes. Compare and publish in one atomic step.
             if (juce::exactlyEqual(control.previous.exchange(value), value)) return;
-            if (restoring) {
-                // Our own restore must never derive steps. A change from any other
-                // thread is real: apply it once the restore has finished. If that
-                // already happened, nobody else will, so apply it here.
-                if (restoringOnThisThread != this) {
-                    deferred = true;
-                    if (!restoring && deferred.exchange(false)) deriveNow();
-                }
-                return;
-            }
-
-            deriveNow();
+            requestSelection();
+           #if defined(SR_TEST_BUILD)
+            if (afterDeriveHook) afterDeriveHook();
+           #endif
+            if (!onMessageThread()) return;
+            // Never wait for restore while holding JUCE's parameter listener lock.
+            const std::unique_lock<std::recursive_mutex> guard(syncLock, std::try_to_lock);
+            if (guard.owns_lock()) announceChanges(gestures.load() <= 0);
             return;
         }
     }
 
     struct Control {
-        juce::AudioProcessorParameter& parameter;
+        juce::RangedAudioParameter& parameter;
+        std::atomic<float>& cached;
         std::atomic<float> previous{parameter.getValue()};
     };
 
@@ -301,16 +299,16 @@ class ScaleState final : private juce::AudioProcessorParameter::Listener {
     juce::AudioParameterInt& tonics;
     juce::AudioParameterFloat& index;
     juce::AudioParameterFloat& mode;
-    Control navigation[3]{{tonics}, {index}, {mode}};
+    Control navigation[3]{{tonics, *state.getRawParameterValue("tonics")},
+                          {index, *state.getRawParameterValue("index")},
+                          {mode, *state.getRawParameterValue("mode")}};
     std::array<juce::AudioParameterInt*, 12> steps{};
-    std::array<std::atomic<int>, 12> stepPrevious{};
-    std::array<std::atomic<int>, 12> lastNotified{};
-    // 12 x 4-bit nibbles: 0 = unset, 1..12 = derived interval. Published atomically as one pattern.
-    std::atomic<uint64_t> pendingPacked{0};
-    std::atomic<unsigned> renotifyMask{0};
+    std::array<std::atomic<float>*, 12> cachedSteps{};
+    std::atomic<uint64_t> sounding{0}, revision{0};
+    std::atomic<float> publishedIndex{0}, publishedMode{0};
+    std::atomic<uint64_t> updates{0};
     std::atomic<int> gestures{0};
-    mutable std::recursive_mutex syncLock;  // Never taken on the audio thread.
-    std::atomic<bool> restoring{false};
-    std::atomic<bool> deferred{false};
+    mutable std::recursive_mutex syncLock;
+    unsigned renotifyMask = 0;
 };
 }  // namespace scale_remapper

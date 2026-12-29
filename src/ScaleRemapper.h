@@ -67,7 +67,7 @@ class MidiScaleRemapper : public AudioProcessor, private Timer, private AsyncUpd
    public:
     MidiScaleRemapper()
         : AudioProcessor(BusesProperties()), parameters(*this, nullptr, "PARAMETERS", createParameterLayout()) {
-        // Derived interval parameters are written from here, never from the audio thread.
+        // Announce derived interval changes outside the host automation callback.
         scaleSync.callback = [this] {
             scale.syncSteps();
             syncLumi();
@@ -94,8 +94,11 @@ class MidiScaleRemapper : public AudioProcessor, private Timer, private AsyncUpd
         lumi.reset();  // Last one out unloads the program from the device.
     }
 
-    // Message thread. Writes derived interval parameters and tells the host about them.
+    // Message thread. Deliver derived interval notifications to the host.
     void syncScale() { scale.syncSteps(); }
+   #if defined(SR_TEST_BUILD)
+    int scaleIntervalCacheForTest() { return static_cast<int>(parameters.getRawParameterValue("interval0")->load()); }
+   #endif
 
     // Message thread. This instance's view of the shared LUMI device. Made on first use (the first
     // sync tick or the first editor) and kept as long as the instance, not as long as the window.
@@ -198,8 +201,7 @@ class MidiScaleRemapper : public AudioProcessor, private Timer, private AsyncUpd
     double getTailLengthSeconds() const override { return 0; }
 
     void getStateInformation(MemoryBlock &destData) override {
-        // Captures APVTS and pending derived steps together so a concurrent syncSteps()
-        // cannot clear pending between copyState() and the overlay.
+        // Use the published scale even when APVTS has not received its callbacks yet.
         auto state = scale.copyState();
         state.addChild(filterState.get().toState(), -1, nullptr);
         state.addChild(navigation.get().toState(), -1, nullptr);
@@ -295,8 +297,9 @@ class MidiScaleRemapper : public AudioProcessor, private Timer, private AsyncUpd
             // A repeated key releases its old route even if the new press is muted.
             notes.release(key, channel, 0, offset, output);
             // Command keys act only while remapping, never sound, and release silently.
-            if (const int direction = transform ? navigation.command(channel, key) : 0; direction != 0) {
-                navigation.push(direction);
+            if (const auto detected = transform ? navigation.detect(channel, key) : decltype(navigation.detect(0, 0)){};
+                detected.direction != 0) {
+                navigation.push(detected);
                 return;
             }
             pitch = transform ? getTransformedNote(key) : key;

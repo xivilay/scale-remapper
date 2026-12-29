@@ -1,67 +1,44 @@
 # ScaleRemapper
 
-MIDI-only effect plug-in and standalone app that remaps the white keys of a standard MIDI keyboard onto any musical scale. Play Dorian, Hirajoshi, Maqam, Raga, or custom interval sets without learning a new keyboard layout.
+**Play a different scale without changing your fingering.** ScaleRemapper is a MIDI effect plug-in and standalone app that maps the white keys of your keyboard to the notes of a scale. Try the same riff in Dorian, Hirajōshi or a scale you build yourself.
 
-### Screenshots
+**[Download ScaleRemapper](https://github.com/xivilay/scale-remapper/releases)** · [What's changed](CHANGELOG.md)
 
-![Play](./docs/screenshots/play.png)
+## Play your first notes
 
-![Explore](./docs/screenshots/explore.png)
+ScaleRemapper changes MIDI notes. It makes no sound on its own.
 
-### Features
+1. **Connect an instrument.** In your DAW, put ScaleRemapper before a synth or piano as a MIDI effect. If your DAW uses separate tracks, route the plug-in's MIDI output to the instrument track instead.
+2. **Pick a scale.** Start with a fresh instance, leave **Major** selected and change **Root** from C to D in **Play**. Make sure the switch at the top says **On**.
+3. **Play C, D, E** on the white keys. You should hear **D, E, F♯**. If you hear both melodies, turn off the direct MIDI route from your keyboard to the instrument.
 
-- **Play and Explore views.** Play shows the current scale, a Mini Orbit pitch circle, and the Original and Remapped keyboards. Explore provides a categorized Atlas, search, tone-count filter, and Modes list.
-- **494 built-in scales.** Verified 12-TET catalogue covering Western tonal/modal, jazz chord-scales, blues, bebop, symmetric/composer scales, Greek, Arabic, Turkish, Persian, Indian, Japanese, Chinese, Korean, Southeast Asian, African, and Indigenous traditions.
-- **Custom scales and presets.** Click keys on the Original keyboard to build any 12-tone interval set, save personal presets, rename or delete them, and import/export as JSON (including legacy `scales.txt` import). Personal presets are shared across all open instances.
-- **Keyboard preset switching.** Optionally bind two black keys (on a chosen or any MIDI channel) to step through presets, even with the plug-in window closed.
-- **Per-instance and per-user state.** Window size, Colors mode, active view, and filters save with each plug-in instance and DAW project. Mini Orbit style and keyboard layout persist per user.
-- **ROLI LUMI support.** Optional key lighting and colour toggle through the ROLI Blocks API (Settings → LUMI).
-- **Host automation.** Root, tones, scale group, mode, interval steps, and bypass are exposed to the host. Existing 0.7.6 DAW projects remain compatible.
+## Play and Explore
 
-### Platforms
+| Play | Explore |
+| --- | --- |
+| ![Play: C Olympos Enharmonic, its intervals and the remapped keyboard](docs/screenshots/play.png) | ![Explore: browsing Japanese koto and shamisen modes in the Atlas](docs/screenshots/explore.png) |
+| See the notes on the pitch circle and compare the Original and Remapped keyboards. | Search 494 built-in scales, browse the Atlas by tradition or filter by number of tones. |
 
-| Platform | Formats | Distribution |
-|---|---|---|
-| macOS (Universal: Apple Silicon + Intel) | VST3, AU, Standalone | `.pkg` installer and portable `.zip` |
-| Windows (x64) | VST3, LV2, Standalone | `.exe` installer and portable `.zip` |
-| Linux (x64) | VST3, LV2, Standalone | `.tar.gz` archive with `install.sh` |
-| iOS | AUv3 | Unsigned `.ipa` for sideloading |
+- **Build your own scale.** Click notes on the **Original** keyboard to edit the scale. Choose any combination of notes from the 12-tone equal-tempered octave.
+- **Keep a personal library.** Save presets, share them as JSON or import a legacy `scales.txt` file. Your presets are available across plug-in instances.
+- **Switch presets while playing.** Assign two black keys to step back and forth, even with the plug-in window closed.
+- **Automate changes.** Record root, scale group, tone count, mode, individual intervals and bypass in your DAW.
+- **Pick up where you left off.** Your DAW project saves the scale, view and filters for each instance. You can also load projects saved with 0.7.6.
+- **Light up a ROLI LUMI.** Enable key lighting in **Settings → LUMI**.
 
-### Building
+## Platforms and formats
 
-Requirements: CMake 3.22+ and a C++17 compiler. JUCE 9.0.7 and `roli_blocks_basics` are pinned as submodules.
+Check the [release assets](https://github.com/xivilay/scale-remapper/releases) for the downloads available for each version.
 
-```sh
-git clone https://github.com/xivilay/scale-remapper
-cd scale-remapper
-git submodule update --init
-```
+| Platform | Formats | Packages |
+| --- | --- | --- |
+| macOS (Apple silicon and Intel) | AU, VST3, standalone | Universal installer (.pkg) and portable .zip |
+| Windows (x64) | VST3, LV2, standalone | Installer (.exe) and portable .zip |
+| Linux (x64) | VST3, LV2, standalone | .tar.gz with `install.sh` |
+| iOS | AUv3 | Unsigned .ipa for sideloading |
 
-On Windows, apply the ROLI MIDI workaround once in Git Bash before configuring:
+## License
 
-```sh
-bash scripts/patches/prepare-roli.sh
-```
+ScaleRemapper is free software under the [GNU AGPL v3](LICENSE.md). It uses JUCE 9 under the same license. See [third-party notices](docs/THIRD_PARTY_NOTICES.md). Version 0.7.6 and earlier were released under GPLv3.
 
-Configure and build:
-
-```sh
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build --config Release
-```
-
-On Windows, `scripts\win\build.bat` (Release) and `scripts\win\debug.bat` (Debug) build Standalone and VST3 into `build/windows-release` and `build/windows-debug`.
-
-### Tests
-
-```sh
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DSR_BUILD_TESTS=ON
-cmake --build build --config Release
-ctest --test-dir build -C Release --output-on-failure
-```
-
-`GoldenMidi` verifies MIDI remapping and state persistence against a recorded reference. `EditorMidi` drives the UI components and requires a display (use `xvfb-run` on headless Linux). Pass `-DSR_COUNT_ALLOCATIONS=ON` with Clang to verify zero allocations in `processBlock` and derived-step calculation (when the host's `MidiBuffer` has sufficient capacity).
-
-### License
-
-ScaleRemapper is free software under the [GNU Affero General Public License v3.0](./LICENSE.md) (AGPL-3.0). It is built with JUCE 9 (AGPLv3). Third-party component notices are listed in [docs/THIRD_PARTY_NOTICES.md](./docs/THIRD_PARTY_NOTICES.md). Version 0.7.6 and earlier were released under GPLv3.
+**For developers:** [Build from source](docs/BUILDING.md) · [Run the tests](tests/README.md)
